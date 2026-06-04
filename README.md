@@ -10,6 +10,8 @@
 - ✅ **数据校验**：使用 CRC32 校验确保数据完整性
 - 📋 **可靠协议**：自定义应用层协议，解决 UDP 粘包和丢包问题
 - ⚙️ **高度可配置**：支持自定义组播地址、端口列表和元数据
+- 🖥️ **多网卡支持**：自动在所有网络接口上发送组播请求，适配多网卡环境
+- 🎯 **智能去重**：基于机器 UUID + 进程 PID 自动去重，避免本地重复发现同一实例
 
 ## 📦 安装
 
@@ -144,9 +146,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #### 客户端接收自定义数据
 
-客户端可以获取服务器返回的自定义数据：
+客户端可以获取服务器返回的自定义数据，包括机器 UUID 和进程 PID：
 
-```rust
+``rust
 use simple_discover::DiscoverClient;
 use std::time::Duration;
 
@@ -162,11 +164,20 @@ async fn main() {
     for (i, device) in devices.iter().enumerate() {
         println!("设备 {}:", i + 1);
         println!("  IP: {}", device.ip);
+        println!("  端口: {}", device.source_port);
+        
+        if let Some(uuid) = &device.machine_uuid {
+            println!("  机器 UUID: {}", uuid);
+        }
+        
+        if let Some(pid) = device.pid {
+            println!("  进程 ID: {}", pid);
+        }
         
         if let Some(data) = &device.data {
-            println!("  数据: {}", serde_json::to_string_pretty(data).unwrap());
+            println!("  自定义数据: {}", serde_json::to_string_pretty(data).unwrap());
         } else {
-            println!("  数据: <无>");
+            println!("  自定义数据: <无>");
         }
         println!();
     }
@@ -179,7 +190,10 @@ async fn main() {
 
 设备 1:
   IP: 192.168.1.100
-  数据: {
+  端口: 10001
+  机器 UUID: f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9
+  进程 ID: 12345
+  自定义数据: {
     "name": "My Service",
     "version": "1.0.0",
     "capabilities": ["http", "grpc"]
@@ -187,8 +201,31 @@ async fn main() {
 
 设备 2:
   IP: 192.168.1.101
-  数据: <无>
+  端口: 10001
+  机器 UUID: a7e92c4d8f1b3a5e6c7d9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c
+  进程 ID: 67890
+  自定义数据: <无>
 ```
+
+**协议格式说明**：
+服务器响应的 payload 采用嵌套结构：
+```json
+{
+  "uuid": "f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9",
+  "pid": 12345,
+  "custom": {
+    "name": "My Service",
+    "version": "1.0.0"
+  }
+}
+```
+其中 `custom` 字段为用户自定义数据，可以为 `null`。
+
+**智能去重说明**：
+- 客户端会自动基于 `machine_uuid` + `pid` 进行去重
+- 同一台机器上的同一个进程实例只会被发现一次
+- 支持同一台机器上运行多个不同的进程实例
+- 无需任何配置，默认启用
 
 ## 📖 API 参考
 
@@ -280,10 +317,28 @@ let devices = client.discover(Duration::from_secs(5)).await?;
 pub struct DiscoveredDevice {
     /// 设备 IP 地址
     pub ip: Ipv4Addr,
-    /// 自定义数据（如果服务器提供了的话）
+    /// 自定义数据（如果服务器提供了的话，不包含 machine_uuid 和 pid）
     pub data: Option<serde_json::Value>,
+    /// 响应来源端口
+    pub source_port: u16,
+    /// 机器 UUID（用于唯一标识物理机器）
+    pub machine_uuid: Option<String>,
+    /// 进程 ID（用于区分同一机器上的不同进程）
+    pub pid: Option<u32>,
 }
 ```
+
+**字段说明**：
+- `ip`: 设备的 IP 地址
+- `data`: 用户自定义的业务数据（自动过滤掉内部的 `machine_uuid` 和 `pid` 字段）
+- `source_port`: 服务器响应的源端口号
+- `machine_uuid`: 机器的唯一标识符（由 `machineid-rs` 库生成）
+- `pid`: 服务器进程的 ID
+
+**智能去重机制**：
+- 客户端默认使用 `(machine_uuid, pid)` 组合进行去重
+- 确保同一台机器上的同一个进程实例只出现一次
+- 支持多网卡环境下的设备发现
 
 ### 自定义数据格式
 
@@ -314,8 +369,9 @@ let data5 = json!(42);
 ```
 
 **注意**：
-- 如果 `custom_data` 为 `None`，服务器响应中的 Payload 将为空
-- Payload 直接是 `custom_data` 的 JSON 序列化结果
+- Payload 始终为非空对象，包含 `uuid`、`pid` 和 `custom` 三个字段
+- `custom` 字段为用户自定义数据，如果未设置则为 `null`
+- 服务器响应始终使用嵌套结构：`{"uuid": "...", "pid": ..., "custom": {...}}`
 
 ## 🔧 协议设计
 
@@ -353,27 +409,44 @@ Payload: (empty)
 #### 响应消息
 
 - **用途**：服务器响应发现请求
-- **Payload**：
-  - 如果配置了 `custom_data`：直接是 `custom_data` 的 JSON 序列化结果
-  - 如果未配置 `custom_data`：为空（长度为 0）
+- **Payload**：包含机器 UUID、进程 PID 和自定义数据的嵌套结构
 
-带自定义数据的响应：
-```
-Header: Magic + Type(1) + Length(N) + CRC32(data)
-Payload: {"name": "My Service", "version": "1.0.0"}
+响应格式（始终为非空对象）：
+```json
+{
+  "uuid": "f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9",
+  "pid": 12345,
+  "custom": {
+    "name": "My Service",
+    "version": "1.0.0"
+  }
+}
 ```
 
-无自定义数据的响应：
+无自定义数据时的响应：
+```json
+{
+  "uuid": "f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9",
+  "pid": 12345,
+  "custom": null
+}
 ```
-Header: Magic + Type(1) + Length(0) + CRC32(empty)
-Payload: (empty)
-```
+
+**字段说明**：
+- `uuid`: 机器唯一标识符（SHA256 哈希值，如 `f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9`，可能为 null，如果获取失败）
+- `pid`: 服务器进程 ID（始终存在）
+- `custom`: 用户自定义的业务数据（可以为 null）
+
+**设计优势**：
+- 结构清晰，便于后续扩展新字段
+- `custom` 字段独立，不影响系统元数据
+- Payload 始终为非空对象，保持协议一致性
 
 ### 设计原则
 
-1. **简洁性**：移除了冗余的 Version 和 type 字段，减少协议开销
+1. **简洁性**：移除了冗余的 Version 字段，减少协议开销
 2. **职责分离**：消息类型由 Header 中的 Type 字段管理，Payload 只承载业务数据
-3. **灵活性**：允许服务器直接发送任意 JSON 结构，无需额外包装
+3. **结构化**：使用统一的嵌套结构（uuid + pid + custom），便于扩展和解析
 4. **可靠性**：通过 CRC32 校验确保数据完整性
 
 ## 🧪 运行示例
@@ -404,6 +477,8 @@ cargo run --example client
 4. **数据大小**：自定义数据不宜过大，建议控制在几 KB 以内
 5. **安全性**：未提供加密或认证机制，仅适用于可信网络环境
 6. **序列化要求**：`with_custom_data()` 要求数据必须能成功序列化为 JSON，避免使用特殊浮点数（如 `NaN`、`Infinity`）
+7. **机器 UUID**：使用 `machineid-rs` 库获取机器唯一标识符，在部分虚拟化环境中可能返回相同值
+8. **多网卡支持**：客户端会自动在所有可用的 IPv4 网络接口上发送组播请求，跳过回环地址
 
 ## 📄 许可证
 

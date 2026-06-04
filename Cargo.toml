@@ -1,6 +1,6 @@
 [package]
 name = "simple-discover"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2024"
 
 description = "A lightweight service discovery library for LAN using UDP multicast with custom data support"
@@ -19,14 +19,15 @@ name = "server"
 path = "examples/server.rs"
 
 [dependencies]
-tonic = { version = "0.14.5", features = ["zstd"] }
-log = "0.4.29"
-tokio = { version = "1.51.1", features = ["full"] }
-tokio-util = "0.7.18"
-serde_json = "1.0.149"
+tonic = { version = "0.14", features = ["zstd"] }
+log = "0.4"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+serde_json = "1.0"
 serde = { version = "1.0.228", features = ["derive"] }
 crc32fast = "1.5.0"
-local-ip-address = "0.6.12"
+local-ip-address = "0.6"
+machineid-rs = "1.2"
 
 [dev-dependencies]
 env_logger = { version = "0.11.10", features = ["auto-color"] }

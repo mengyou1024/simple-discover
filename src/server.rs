@@ -1,11 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
+use machineid_rs::{Encryption, HWIDComponent, IdBuilder};
 use tokio::{net::UdpSocket, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    DiscoverConfig, DiscoverError, MSG_TYPE_REQUEST, PROTOCOL_BUFFER_SIZE, decode_message,
-    encode_response,
+    DiscoverConfig, DiscoverError, MSG_TYPE_REQUEST, PROTOCOL_BUFFER_SIZE, UUID_BUILD_KEY,
+    decode_message, encode_response,
 };
 
 /// 获取可用的套接字
@@ -24,6 +25,27 @@ async fn get_available_socket(ports: &[u16], listen_addr: Ipv4Addr) -> crate::Re
         }
     }
     Err(DiscoverError::NoAvailablePort)
+}
+
+/// 获取机器 UUID
+fn get_machine_uuid() -> Option<String> {
+    let mut builder = IdBuilder::new(Encryption::SHA256);
+    builder
+        .add_component(HWIDComponent::SystemID)
+        .add_component(HWIDComponent::CPUCores)
+        .add_component(HWIDComponent::OSName)
+        .add_component(HWIDComponent::Username)
+        .add_component(HWIDComponent::MachineName)
+        .add_component(HWIDComponent::MacAddress)
+        .add_component(HWIDComponent::CPUID)
+        .add_component(HWIDComponent::DriveSerial);
+
+    builder.build(UUID_BUILD_KEY).ok()
+}
+
+/// 获取当前进程 ID
+fn get_pid() -> u32 {
+    std::process::id()
 }
 
 /// 处理单个发现请求
@@ -46,8 +68,26 @@ async fn handle_discover_request(
             if msg_type == MSG_TYPE_REQUEST {
                 log::info!("recv request from {} at multicast {}", src, multicast_addr);
 
+                // 构建响应数据，使用嵌套结构
+                let mut response_data = serde_json::Map::new();
+                
+                // 添加机器 UUID
+                if let Some(uuid) = get_machine_uuid() {
+                    response_data.insert("uuid".to_string(), serde_json::Value::String(uuid));
+                } else {
+                    response_data.insert("uuid".to_string(), serde_json::Value::Null);
+                }
+                
+                // 添加进程 ID
+                response_data.insert("pid".to_string(), serde_json::Value::Number(get_pid().into()));
+                
+                // 添加自定义数据（放在 custom 字段中，可以为 null）
+                response_data.insert("custom".to_string(), custom_data.cloned().unwrap_or(serde_json::Value::Null));
+                
+                let merged_data = serde_json::Value::Object(response_data);
+
                 // 编码响应
-                match encode_response(custom_data) {
+                match encode_response(Some(&merged_data)) {
                     Ok(response_buf) => match socket.send_to(&response_buf, src).await {
                         Ok(_) => log::info!("send response to {}", src),
                         Err(err) => log::error!("send error: {}", err),

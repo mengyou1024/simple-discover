@@ -6,7 +6,7 @@ use simple_discover::DiscoverClient;
 async fn main() {
     env_logger::init();
 
-    // 使用默认配置
+    // 使用默认配置（基于 UUID+PID 去重）
     let client = DiscoverClient::new();
     let devices = client.discover(Duration::from_secs(5)).await.unwrap();
 
@@ -26,10 +26,17 @@ async fn main() {
     for (i, device) in devices.iter().enumerate() {
         println!("Device {}:", i + 1);
         println!("  IP: {}", device.ip);
+        println!("  Port: {}", device.source_port);
+        if let Some(uuid) = &device.machine_uuid {
+            println!("  Machine UUID: {}", uuid);
+        }
+        if let Some(pid) = device.pid {
+            println!("  PID: {}", pid);
+        }
         if let Some(data) = &device.data {
-            println!("  Data: {}", serde_json::to_string_pretty(data).unwrap());
+            println!("  Custom Data: {}", serde_json::to_string_pretty(data).unwrap());
         } else {
-            println!("  Data: <none>");
+            println!("  Custom Data: <none>");
         }
         println!();
     }

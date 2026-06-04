@@ -10,6 +10,8 @@ A lightweight service discovery library based on Rust, using UDP multicast to im
 - ✅ **Data Validation**: Uses CRC32 checksums to ensure data integrity
 - 📋 **Reliable Protocol**: Custom application-layer protocol to solve UDP packet sticking and loss problems
 - ⚙️ **Highly Configurable**: Supports custom multicast addresses, port lists, and metadata
+- 🖥️ **Multi-NIC Support**: Automatically sends multicast requests on all network interfaces, adapting to multi-NIC environments
+- 🎯 **Smart Deduplication**: Automatically deduplicates based on machine UUID + process PID, avoiding duplicate discovery of local instances
 
 ## 📦 Installation
 
@@ -144,9 +146,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #### Client Receiving Custom Data
 
-The client can retrieve custom data returned by the server:
+The client can retrieve custom data returned by the server, including machine UUID and process PID:
 
-```rust
+``rust
 use simple_discover::DiscoverClient;
 use std::time::Duration;
 
@@ -162,11 +164,20 @@ async fn main() {
     for (i, device) in devices.iter().enumerate() {
         println!("Device {}:", i + 1);
         println!("  IP: {}", device.ip);
+        println!("  Port: {}", device.source_port);
+        
+        if let Some(uuid) = &device.machine_uuid {
+            println!("  Machine UUID: {}", uuid);
+        }
+        
+        if let Some(pid) = device.pid {
+            println!("  Process ID: {}", pid);
+        }
         
         if let Some(data) = &device.data {
-            println!("  Data: {}", serde_json::to_string_pretty(data).unwrap());
+            println!("  Custom Data: {}", serde_json::to_string_pretty(data).unwrap());
         } else {
-            println!("  Data: <none>");
+            println!("  Custom Data: <none>");
         }
         println!();
     }
@@ -179,7 +190,10 @@ Discovered 2 devices:
 
 Device 1:
   IP: 192.168.1.100
-  Data: {
+  Port: 10001
+  Machine UUID: f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9
+  Process ID: 12345
+  Custom Data: {
     "name": "My Service",
     "version": "1.0.0",
     "capabilities": ["http", "grpc"]
@@ -187,8 +201,31 @@ Device 1:
 
 Device 2:
   IP: 192.168.1.101
-  Data: <none>
+  Port: 10001
+  Machine UUID: a7e92c4d8f1b3a5e6c7d9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c
+  Process ID: 67890
+  Custom Data: <none>
 ```
+
+**Protocol Format**:
+The server response payload uses a nested structure:
+```json
+{
+  "uuid": "f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9",
+  "pid": 12345,
+  "custom": {
+    "name": "My Service",
+    "version": "1.0.0"
+  }
+}
+```
+Where the `custom` field contains user-defined data and can be `null`.
+
+**Smart Deduplication**:
+- The client automatically deduplicates based on `machine_uuid` + `pid`
+- The same process instance on the same machine is discovered only once
+- Supports running multiple different process instances on the same machine
+- Enabled by default, no configuration required
 
 ## 📖 API Reference
 
@@ -280,10 +317,26 @@ The struct returned after the client discovers devices:
 pub struct DiscoveredDevice {
     /// Device IP address
     pub ip: Ipv4Addr,
-    /// Custom data (if provided by the server)
+    /// Custom data (if provided by the server, excluding machine_uuid and pid)
     pub data: Option<serde_json::Value>,
+    /// Response source port
+    pub source_port: u16,
+    /// Machine UUID (used to uniquely identify physical machines)
+    pub machine_uuid: Option<String>,
+    /// Process ID (used to distinguish different processes on the same machine)
+    pub pid: Option<u32>,
 }
 ```
+
+**Field Descriptions**:
+- `uuid`: Machine unique identifier (SHA256 hash, e.g., `f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9`, may be null if retrieval fails)
+- `pid`: Server process ID (always present)
+- `custom`: User-defined business data (can be null)
+
+**Smart Deduplication Mechanism**:
+- The client deduplicates by default using the `(machine_uuid, pid)` combination
+- Ensures the same process instance on the same machine appears only once
+- Supports device discovery in multi-NIC environments
 
 ### Custom Data Format
 
@@ -314,8 +367,9 @@ let data5 = json!(42);
 ```
 
 **Notes**:
-- If `custom_data` is `None`, the Payload in the server response will be empty
-- The Payload is directly the JSON serialization result of `custom_data`
+- The Payload is always a non-empty object containing three fields: `uuid`, `pid`, and `custom`
+- The `custom` field contains user-defined data, which is `null` if not set
+- Server responses always use a nested structure: `{"uuid": "...", "pid": ..., "custom": {...}}`
 
 ## 🔧 Protocol Design
 
@@ -353,27 +407,44 @@ Payload: (empty)
 #### Response Message
 
 - **Purpose**: Server responds to discovery request
-- **Payload**:
-  - If `custom_data` is configured: Directly the JSON serialization result of `custom_data`
-  - If `custom_data` is not configured: Empty (length is 0)
+- **Payload**: Nested structure containing machine UUID, process PID, and custom data
 
-Response with custom data:
+Response format (always a non-empty object):
 ```
-Header: Magic + Type(1) + Length(N) + CRC32(data)
-Payload: {"name": "My Service", "version": "1.0.0"}
+{
+  "uuid": "f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9",
+  "pid": 12345,
+  "custom": {
+    "name": "My Service",
+    "version": "1.0.0"
+  }
+}
 ```
 
 Response without custom data:
+```json
+{
+  "uuid": "f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9",
+  "pid": 12345,
+  "custom": null
+}
 ```
-Header: Magic + Type(1) + Length(0) + CRC32(empty)
-Payload: (empty)
-```
+
+**Field Descriptions**:
+- `uuid`: Machine unique identifier (SHA256 hash, e.g., `f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9`, may be null if retrieval fails)
+- `pid`: Server process ID (always present)
+- `custom`: User-defined business data (can be null)
+
+**Design Advantages**:
+- Clear structure, easy to extend with new fields in the future
+- `custom` field is independent, doesn't affect system metadata
+- Payload is always a non-empty object, maintaining protocol consistency
 
 ### Design Principles
 
-1. **Simplicity**: Removed redundant Version and type fields to reduce protocol overhead
+1. **Simplicity**: Removed redundant Version field to reduce protocol overhead
 2. **Separation of Concerns**: Message type is managed by the Type field in the Header, Payload only carries business data
-3. **Flexibility**: Allows servers to send arbitrary JSON structures directly without additional wrapping
+3. **Structured**: Uses a unified nested structure (uuid + pid + custom) for easy extension and parsing
 4. **Reliability**: Ensures data integrity through CRC32 checksums
 
 ## 🧪 Running Examples
@@ -404,6 +475,8 @@ cargo run --example client
 4. **Data Size**: Custom data should not be too large, recommended to keep within a few KB
 5. **Security**: No encryption or authentication mechanisms provided, only suitable for trusted network environments
 6. **Serialization Requirements**: `with_custom_data()` requires data to be successfully serializable to JSON, avoid using special floating-point numbers (such as `NaN`, `Infinity`)
+7. **Machine UUID**: Uses the `machineid-rs` library to obtain machine unique identifier, which may return the same value in some virtualized environments
+8. **Multi-NIC Support**: The client automatically sends multicast requests on all available IPv4 network interfaces, skipping loopback addresses
 
 ## 📄 License
 

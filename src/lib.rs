@@ -22,6 +22,8 @@ const MSG_TYPE_RESPONSE: u8 = 1;
 const PROTOCOL_HEADER_SIZE: usize = 13;
 /// 协议缓冲区大小
 const PROTOCOL_BUFFER_SIZE: usize = 4096;
+/// UUID生成器使用的key
+const UUID_BUILD_KEY: &str = "simple-discover";
 
 /// 发现配置
 #[derive(Debug, Clone)]
@@ -111,6 +113,12 @@ pub struct DiscoveredDevice {
     pub ip: Ipv4Addr,
     /// 自定义数据（如果服务器提供了的话）
     pub data: Option<serde_json::Value>,
+    /// 响应来源端口（用于区分同一IP的不同服务实例）
+    pub source_port: u16,
+    /// 机器 UUID（用于唯一标识物理机器）
+    pub machine_uuid: Option<String>,
+    /// 进程 ID（用于区分同一机器上的不同进程）
+    pub pid: Option<u32>,
 }
 
 /// 计算 CRC32 校验码
