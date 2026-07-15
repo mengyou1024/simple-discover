@@ -146,7 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #### 客户端接收自定义数据
 
-客户端可以获取服务器返回的自定义数据，包括机器 UUID 和进程 PID：
+客户端可以获取服务器返回的自定义数据，包括机器 UUID、进程 PID 和响应延迟：
 
 ``rust
 use simple_discover::DiscoverClient;
@@ -165,6 +165,7 @@ async fn main() {
         println!("设备 {}:", i + 1);
         println!("  IP: {}", device.ip);
         println!("  端口: {}", device.source_port);
+        println!("  延迟: {} ms", device.latency_ms);
         
         if let Some(uuid) = &device.machine_uuid {
             println!("  机器 UUID: {}", uuid);
@@ -191,6 +192,7 @@ async fn main() {
 设备 1:
   IP: 192.168.1.100
   端口: 10001
+  延迟: 3 ms
   机器 UUID: f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9
   进程 ID: 12345
   自定义数据: {
@@ -202,6 +204,7 @@ async fn main() {
 设备 2:
   IP: 192.168.1.101
   端口: 10001
+  延迟: 5 ms
   机器 UUID: a7e92c4d8f1b3a5e6c7d9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c
   进程 ID: 67890
   自定义数据: <无>
@@ -325,6 +328,8 @@ pub struct DiscoveredDevice {
     pub machine_uuid: Option<String>,
     /// 进程 ID（用于区分同一机器上的不同进程）
     pub pid: Option<u32>,
+    /// 响应延迟（毫秒）
+    pub latency_ms: u128,
 }
 ```
 
@@ -334,9 +339,11 @@ pub struct DiscoveredDevice {
 - `source_port`: 服务器响应的源端口号
 - `machine_uuid`: 机器的唯一标识符（由 `machineid-rs` 库生成）
 - `pid`: 服务器进程的 ID
+- `latency_ms`: 从发送请求到收到响应的延迟时间（毫秒）
 
 **智能去重机制**：
 - 客户端默认使用 `(machine_uuid, pid)` 组合进行去重
+- 对于相同的设备，保留延迟最低的实例
 - 确保同一台机器上的同一个进程实例只出现一次
 - 支持多网卡环境下的设备发现
 

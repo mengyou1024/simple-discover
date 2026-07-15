@@ -27,6 +27,7 @@ async fn main() {
         println!("Device {}:", i + 1);
         println!("  IP: {}", device.ip);
         println!("  Port: {}", device.source_port);
+        println!("  Latency: {} ms", device.latency_ms);
         if let Some(uuid) = &device.machine_uuid {
             println!("  Machine UUID: {}", uuid);
         }

@@ -119,6 +119,8 @@ pub struct DiscoveredDevice {
     pub machine_uuid: Option<String>,
     /// 进程 ID（用于区分同一机器上的不同进程）
     pub pid: Option<u32>,
+    /// 响应延迟（毫秒）
+    pub latency_ms: u32,
 }
 
 /// 计算 CRC32 校验码
