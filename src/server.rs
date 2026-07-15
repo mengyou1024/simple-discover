@@ -70,20 +70,26 @@ async fn handle_discover_request(
 
                 // 构建响应数据，使用嵌套结构
                 let mut response_data = serde_json::Map::new();
-                
+
                 // 添加机器 UUID
                 if let Some(uuid) = get_machine_uuid() {
                     response_data.insert("uuid".to_string(), serde_json::Value::String(uuid));
                 } else {
                     response_data.insert("uuid".to_string(), serde_json::Value::Null);
                 }
-                
+
                 // 添加进程 ID
-                response_data.insert("pid".to_string(), serde_json::Value::Number(get_pid().into()));
-                
+                response_data.insert(
+                    "pid".to_string(),
+                    serde_json::Value::Number(get_pid().into()),
+                );
+
                 // 添加自定义数据（放在 custom 字段中，可以为 null）
-                response_data.insert("custom".to_string(), custom_data.cloned().unwrap_or(serde_json::Value::Null));
-                
+                response_data.insert(
+                    "custom".to_string(),
+                    custom_data.cloned().unwrap_or(serde_json::Value::Null),
+                );
+
                 let merged_data = serde_json::Value::Object(response_data);
 
                 // 编码响应

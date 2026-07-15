@@ -42,14 +42,14 @@ impl DiscoverClient {
     /// `Vec<DiscoveredDevice>` - 发现到的设备列表（包含 IP 和可选的自定义数据）
     pub async fn discover(&self, timeout: Duration) -> crate::Result<Vec<DiscoveredDevice>> {
         let instant = Instant::now();
-        
+
         // 获取所有可用的 IPv4 网络接口
         let interfaces = local_ip_address::list_afinet_netifas()
             .map_err(|e| DiscoverError::Other(e.to_string()))?;
 
         // 为每个有效的 IPv4 接口创建 socket 并加入组播组
         let mut sockets = Vec::new();
-        
+
         for (name, addr) in &interfaces {
             let IpAddr::V4(ip) = addr else {
                 continue;
@@ -66,11 +66,18 @@ impl DiscoverClient {
             match UdpSocket::bind(bind_addr).await {
                 Ok(socket) => {
                     // 尝试加入组播组
-                    if socket.join_multicast_v4(self.config.multicast_addr, *ip).is_ok() {
+                    if socket
+                        .join_multicast_v4(self.config.multicast_addr, *ip)
+                        .is_ok()
+                    {
                         log::info!("Joined multicast group on interface {} ({})", name, ip);
                         sockets.push((socket, *ip));
                     } else {
-                        log::warn!("Failed to join multicast group on interface {} ({})", name, ip);
+                        log::warn!(
+                            "Failed to join multicast group on interface {} ({})",
+                            name,
+                            ip
+                        );
                     }
                 }
                 Err(err) => {
@@ -93,7 +100,11 @@ impl DiscoverClient {
             for port in &self.config.ports {
                 let multiaddr = SocketAddrV4::new(self.config.multicast_addr, *port);
                 if let Err(err) = socket.send_to(&request_buf, multiaddr).await {
-                    log::warn!("Failed to send request via {:?}: {}", socket.local_addr(), err);
+                    log::warn!(
+                        "Failed to send request via {:?}: {}",
+                        socket.local_addr(),
+                        err
+                    );
                 }
             }
         }
@@ -112,7 +123,7 @@ impl DiscoverClient {
         // 从所有 socket 接收响应
         loop {
             let mut received_any = false;
-            
+
             for (socket, _ip) in &sockets {
                 match timeout_at(instant + timeout, socket.recv_from(&mut buf)).await {
                     Ok(Ok((len, src))) => {
@@ -132,24 +143,29 @@ impl DiscoverClient {
                                     let mut pid = None;
                                     let mut custom_data = None;
 
-                                    if let Some(data_obj) = json.as_ref().and_then(|v| v.as_object()) {
+                                    if let Some(data_obj) =
+                                        json.as_ref().and_then(|v| v.as_object())
+                                    {
                                         // 提取 uuid
                                         if let Some(uuid_val) = data_obj.get("uuid")
-                                            && let Some(uuid_str) = uuid_val.as_str() {
-                                                machine_uuid = Some(uuid_str.to_string());
-                                            }
-                                        
+                                            && let Some(uuid_str) = uuid_val.as_str()
+                                        {
+                                            machine_uuid = Some(uuid_str.to_string());
+                                        }
+
                                         // 提取 pid
                                         if let Some(pid_val) = data_obj.get("pid")
-                                            && let Some(pid_num) = pid_val.as_u64() {
-                                                pid = Some(pid_num as u32);
-                                            }
-                                        
+                                            && let Some(pid_num) = pid_val.as_u64()
+                                        {
+                                            pid = Some(pid_num as u32);
+                                        }
+
                                         // 提取 custom 字段（用户自定义数据）
                                         if let Some(custom_val) = data_obj.get("custom")
-                                            && !custom_val.is_null() {
-                                                custom_data = Some(custom_val.clone());
-                                            }
+                                            && !custom_val.is_null()
+                                        {
+                                            custom_data = Some(custom_val.clone());
+                                        }
                                     }
 
                                     log::info!(
@@ -160,13 +176,20 @@ impl DiscoverClient {
                                         pid
                                     );
 
-                                    devices.push(DiscoveredDevice { 
-                                        ip, 
-                                        data: custom_data,
-                                        source_port,
-                                        machine_uuid,
-                                        pid,
-                                    });
+                                    if self.config.ports.contains(&source_port) {
+                                        devices.push(DiscoveredDevice {
+                                            ip,
+                                            data: custom_data,
+                                            source_port,
+                                            machine_uuid,
+                                            pid,
+                                        });
+                                    } else {
+                                        log::warn!(
+                                            "Received response from unexpected port: {}",
+                                            source_port
+                                        );
+                                    }
                                 }
                             }
                         } else {
@@ -190,9 +213,7 @@ impl DiscoverClient {
 
         // 去重：基于 UUID + PID（同一机器上的同一进程只保留一个）
         devices.sort_by_key(|a| (a.machine_uuid.clone(), a.pid));
-        devices.dedup_by(|a, b| {
-            a.machine_uuid == b.machine_uuid && a.pid == b.pid
-        });
+        devices.dedup_by(|a, b| a.machine_uuid == b.machine_uuid && a.pid == b.pid);
 
         log::info!("Discovery completed, found {} devices", devices.len());
 

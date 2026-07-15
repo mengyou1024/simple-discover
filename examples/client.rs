@@ -34,7 +34,10 @@ async fn main() {
             println!("  PID: {}", pid);
         }
         if let Some(data) = &device.data {
-            println!("  Custom Data: {}", serde_json::to_string_pretty(data).unwrap());
+            println!(
+                "  Custom Data: {}",
+                serde_json::to_string_pretty(data).unwrap()
+            );
         } else {
             println!("  Custom Data: <none>");
         }
