@@ -11,7 +11,8 @@
 - 📋 **可靠协议**：自定义应用层协议，解决 UDP 粘包和丢包问题
 - ⚙️ **高度可配置**：支持自定义组播地址、端口列表和元数据
 - 🖥️ **多网卡支持**：自动在所有网络接口上发送组播请求，适配多网卡环境
-- 🎯 **智能去重**：基于机器 UUID + 进程 PID 自动去重，避免本地重复发现同一实例
+- 🎯 **智能去重**：基于机器 UUID + 进程 PID 自动去重，避免本地重复发现同一实例；UUID 缺失时回退到 IP + 端口
+- 🔁 **可靠发现**：超时窗口内周期性重发请求，并持续接收每张网卡上的所有设备响应
 
 ## 📦 安装
 
@@ -225,9 +226,10 @@ async fn main() {
 其中 `custom` 字段为用户自定义数据，可以为 `null`。
 
 **智能去重说明**：
-- 客户端会自动基于 `machine_uuid` + `pid` 进行去重
+- 客户端会自动基于 `machine_uuid` + `pid` 进行去重，保留延迟最低的记录
 - 同一台机器上的同一个进程实例只会被发现一次
 - 支持同一台机器上运行多个不同的进程实例
+- 当机器 UUID 或 PID 缺失时，回退使用 `IP + 响应源端口` 作为去重键，避免跨机器误合并
 - 无需任何配置，默认启用
 
 ## 📖 API 参考
@@ -282,7 +284,7 @@ let server = DiscoverServer::with_config(config)
 #### 启动和停止
 
 ```rust
-// 启动服务器
+// 启动服务器（每个服务器实例只能启动一次，重复调用返回 AlreadyStarted 错误）
 let handle = server.start().await?;
 
 // 停止服务器
@@ -310,6 +312,8 @@ let client = DiscoverClient::with_config(config);
 let devices = client.discover(Duration::from_secs(5)).await?;
 ```
 
+在 `timeout` 窗口内，客户端会每隔 500ms 重发一次请求，并持续接收每张网卡上的全部响应，直到超时后统一去重返回。
+
 ### 数据结构
 
 #### `DiscoveredDevice`
@@ -329,7 +333,7 @@ pub struct DiscoveredDevice {
     /// 进程 ID（用于区分同一机器上的不同进程）
     pub pid: Option<u32>,
     /// 响应延迟（毫秒）
-    pub latency_ms: u128,
+    pub latency_ms: u32,
 }
 ```
 
@@ -342,8 +346,8 @@ pub struct DiscoveredDevice {
 - `latency_ms`: 从发送请求到收到响应的延迟时间（毫秒）
 
 **智能去重机制**：
-- 客户端默认使用 `(machine_uuid, pid)` 组合进行去重
-- 对于相同的设备，保留延迟最低的实例
+- 客户端默认使用 `(machine_uuid, pid)` 组合进行去重；任一项缺失时回退为 `(ip, source_port)`
+- 对于相同的实例，保留延迟最低的记录
 - 确保同一台机器上的同一个进程实例只出现一次
 - 支持多网卡环境下的设备发现
 
@@ -481,7 +485,7 @@ cargo run --example client
 1. **局域网限制**：仅适用于局域网（LAN）环境，依赖 UDP 组播支持
 2. **防火墙配置**：确保防火墙允许组播流量和配置的端口
 3. **跨子网限制**：组播通常不能跨越不同子网
-4. **数据大小**：自定义数据不宜过大，建议控制在几 KB 以内
+4. **数据大小**：单个响应报文（含 13 字节协议头及 `uuid`/`pid`/`custom` 包装）上限为 4096 字节，自定义数据过大时 `with_custom_data()` 会 panic，建议控制在几 KB 以内
 5. **安全性**：未提供加密或认证机制，仅适用于可信网络环境
 6. **序列化要求**：`with_custom_data()` 要求数据必须能成功序列化为 JSON，避免使用特殊浮点数（如 `NaN`、`Infinity`）
 7. **机器 UUID**：使用 `machineid-rs` 库获取机器唯一标识符，在部分虚拟化环境中可能返回相同值

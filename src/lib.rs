@@ -78,6 +78,10 @@ pub enum DiscoverError {
     Io(io::Error),
     /// 没有可用端口
     NoAvailablePort,
+    /// 没有可用的网络接口
+    NoAvailableInterface,
+    /// 服务器已经启动
+    AlreadyStarted,
     /// 协议错误
     Protocol(String),
     /// 其他错误
@@ -89,6 +93,8 @@ impl fmt::Display for DiscoverError {
         match self {
             DiscoverError::Io(err) => write!(f, "{}", err),
             DiscoverError::NoAvailablePort => write!(f, "No available port"),
+            DiscoverError::NoAvailableInterface => write!(f, "No available network interface"),
+            DiscoverError::AlreadyStarted => write!(f, "Discover server is already started"),
             DiscoverError::Protocol(msg) => write!(f, "Protocol error: {}", msg),
             DiscoverError::Other(msg) => write!(f, "Error: {}", msg),
         }
@@ -203,14 +209,21 @@ fn decode_message(buffer: &[u8]) -> crate::Result<(u8, Option<serde_json::Value>
     }
 
     let msg_type = buffer[4];
+    if msg_type != MSG_TYPE_REQUEST && msg_type != MSG_TYPE_RESPONSE {
+        return Err(DiscoverError::Protocol(format!(
+            "Unknown message type: {}",
+            msg_type
+        )));
+    }
+
     let length = u32::from_le_bytes(buffer[5..9].try_into().unwrap()) as usize;
     let expected_crc = u32::from_le_bytes(buffer[9..13].try_into().unwrap());
 
-    if buffer.len() < PROTOCOL_HEADER_SIZE + length {
+    let available = buffer.len() - PROTOCOL_HEADER_SIZE;
+    if length > available {
         return Err(DiscoverError::Protocol(format!(
             "Incomplete message: buffer has {} bytes, payload needs {} bytes",
-            buffer.len() - PROTOCOL_HEADER_SIZE,
-            length
+            available, length
         )));
     }
 

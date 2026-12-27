@@ -11,7 +11,8 @@ A lightweight service discovery library based on Rust, using UDP multicast to im
 - 📋 **Reliable Protocol**: Custom application-layer protocol to solve UDP packet sticking and loss problems
 - ⚙️ **Highly Configurable**: Supports custom multicast addresses, port lists, and metadata
 - 🖥️ **Multi-NIC Support**: Automatically sends multicast requests on all network interfaces, adapting to multi-NIC environments
-- 🎯 **Smart Deduplication**: Automatically deduplicates based on machine UUID + process PID, avoiding duplicate discovery of local instances
+- 🎯 **Smart Deduplication**: Automatically deduplicates based on machine UUID + process PID, avoiding duplicate discovery of local instances; falls back to IP + source port when UUID/PID is missing
+- 🔁 **Reliable Discovery**: Periodically resends requests within the timeout window and collects all responses on every network interface
 
 ## 📦 Installation
 
@@ -224,9 +225,10 @@ The server response payload uses a nested structure:
 Where the `custom` field contains user-defined data and can be `null`.
 
 **Smart Deduplication**:
-- The client automatically deduplicates based on `machine_uuid` + `pid`
+- The client automatically deduplicates based on `machine_uuid` + `pid`, keeping the record with the lowest latency
 - The same process instance on the same machine is discovered only once
 - Supports running multiple different process instances on the same machine
+- Falls back to `IP + response source port` when machine UUID or PID is missing, avoiding cross-machine merging
 - Enabled by default, no configuration required
 
 ## 📖 API Reference
@@ -281,7 +283,7 @@ let server = DiscoverServer::with_config(config)
 #### Starting and Stopping
 
 ```rust
-// Start the server
+// Start the server (each server instance can only be started once; a second call returns AlreadyStarted)
 let handle = server.start().await?;
 
 // Stop the server
@@ -328,7 +330,7 @@ pub struct DiscoveredDevice {
     /// Process ID (used to distinguish different processes on the same machine)
     pub pid: Option<u32>,
     /// Response latency in milliseconds
-    pub latency_ms: u128,
+    pub latency_ms: u32,
 }
 ```
 
@@ -341,8 +343,8 @@ pub struct DiscoveredDevice {
 - `latency_ms`: Latency from sending request to receiving response (in milliseconds)
 
 **Smart Deduplication Mechanism**:
-- The client deduplicates by default using the `(machine_uuid, pid)` combination
-- For the same device, keeps the instance with the lowest latency
+- The client deduplicates by default using the `(machine_uuid, pid)` combination; when either is missing it falls back to `(ip, source_port)`
+- For the same instance, keeps the record with the lowest latency
 - Ensures the same process instance on the same machine appears only once
 - Supports device discovery in multi-NIC environments
 
@@ -480,7 +482,7 @@ cargo run --example client
 1. **LAN Limitation**: Only applicable to LAN environments, relies on UDP multicast support
 2. **Firewall Configuration**: Ensure firewalls allow multicast traffic and configured ports
 3. **Cross-subnet Limitation**: Multicast typically cannot cross different subnets
-4. **Data Size**: Custom data should not be too large, recommended to keep within a few KB
+4. **Data Size**: A single response packet (including the 13-byte protocol header and the `uuid`/`pid`/`custom` wrapper) is limited to 4096 bytes; `with_custom_data()` panics when the encoded response exceeds this limit
 5. **Security**: No encryption or authentication mechanisms provided, only suitable for trusted network environments
 6. **Serialization Requirements**: `with_custom_data()` requires data to be successfully serializable to JSON, avoid using special floating-point numbers (such as `NaN`, `Infinity`)
 7. **Machine UUID**: Uses the `machineid-rs` library to obtain machine unique identifier, which may return the same value in some virtualized environments
