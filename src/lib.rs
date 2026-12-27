@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 /// 客户端
 mod client;
@@ -11,6 +12,12 @@ mod server;
 const DEFAULT_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 100);
 /// 默认设备发现可用的端口(使用多个端口, 防止端口被某一程序占用)
 const DEFAULT_DISCOVER_PORT: &[u16] = &[10001, 10010, 10100, 11000];
+/// 默认发现请求重发间隔
+const DEFAULT_RESEND_INTERVAL: Duration = Duration::from_millis(500);
+/// 默认每来源 IP 每秒最大响应数
+const DEFAULT_RATE_LIMIT_PER_SOURCE: u32 = 50;
+/// 默认全局每秒最大响应数
+const DEFAULT_RATE_LIMIT_GLOBAL: u32 = 500;
 
 /// 协议魔数 "SDSC" (Simple Discover Service Code)
 const PROTOCOL_MAGIC: u32 = 0x53445343;
@@ -20,8 +27,10 @@ const MSG_TYPE_REQUEST: u8 = 0;
 const MSG_TYPE_RESPONSE: u8 = 1;
 /// 协议头部长度：Magic(4) + Type(1) + Length(4) + CRC32(4) = 13 bytes
 const PROTOCOL_HEADER_SIZE: usize = 13;
-/// 协议缓冲区大小
+/// 协议缓冲区大小（接收缓冲区，兼容读取较大报文）
 const PROTOCOL_BUFFER_SIZE: usize = 4096;
+/// 单个响应报文最大长度：适配以太网 MTU 1500（1500 - 20 IP - 8 UDP），避免 IP 分片
+const MAX_RESPONSE_SIZE: usize = 1472;
 /// UUID生成器使用的key
 const UUID_BUILD_KEY: &str = "simple-discover";
 
@@ -34,6 +43,14 @@ pub struct DiscoverConfig {
     pub ports: Vec<u16>,
     /// 自定义监听地址（可选），如果设置则使用此地址而不是 0.0.0.0
     pub listen_addr: Ipv4Addr,
+    /// 是否同时使用回环接口发现本机服务（没有其他可用网卡时会自动回退到回环单播）
+    pub include_loopback: bool,
+    /// 发现请求重发间隔，设为 0 表示只发送一次不重发
+    pub resend_interval: Duration,
+    /// 服务端每秒每个来源 IP 最大响应数，0 表示不限制
+    pub rate_limit_per_source: u32,
+    /// 服务端每秒全局最大响应数，0 表示不限制
+    pub rate_limit_global: u32,
 }
 
 impl Default for DiscoverConfig {
@@ -42,6 +59,10 @@ impl Default for DiscoverConfig {
             multicast_addr: DEFAULT_MULTICAST_ADDR,
             ports: DEFAULT_DISCOVER_PORT.to_vec(),
             listen_addr: Ipv4Addr::UNSPECIFIED,
+            include_loopback: false,
+            resend_interval: DEFAULT_RESEND_INTERVAL,
+            rate_limit_per_source: DEFAULT_RATE_LIMIT_PER_SOURCE,
+            rate_limit_global: DEFAULT_RATE_LIMIT_GLOBAL,
         }
     }
 }
@@ -69,6 +90,30 @@ impl DiscoverConfig {
         self.listen_addr = addr.into();
         self
     }
+
+    /// 设置是否同时使用回环接口
+    pub fn set_include_loopback(mut self, include_loopback: bool) -> Self {
+        self.include_loopback = include_loopback;
+        self
+    }
+
+    /// 设置发现请求重发间隔，设为 0 表示只发送一次不重发
+    pub fn set_resend_interval(mut self, interval: Duration) -> Self {
+        self.resend_interval = interval;
+        self
+    }
+
+    /// 设置服务端每秒每个来源 IP 最大响应数，0 表示不限制
+    pub fn set_rate_limit_per_source(mut self, limit: u32) -> Self {
+        self.rate_limit_per_source = limit;
+        self
+    }
+
+    /// 设置服务端每秒全局最大响应数，0 表示不限制
+    pub fn set_rate_limit_global(mut self, limit: u32) -> Self {
+        self.rate_limit_global = limit;
+        self
+    }
 }
 
 /// 自定义错误类型
@@ -82,6 +127,8 @@ pub enum DiscoverError {
     NoAvailableInterface,
     /// 服务器已经启动
     AlreadyStarted,
+    /// 配置无效
+    InvalidConfig(String),
     /// 协议错误
     Protocol(String),
     /// 其他错误
@@ -95,6 +142,7 @@ impl fmt::Display for DiscoverError {
             DiscoverError::NoAvailablePort => write!(f, "No available port"),
             DiscoverError::NoAvailableInterface => write!(f, "No available network interface"),
             DiscoverError::AlreadyStarted => write!(f, "Discover server is already started"),
+            DiscoverError::InvalidConfig(msg) => write!(f, "Invalid config: {}", msg),
             DiscoverError::Protocol(msg) => write!(f, "Protocol error: {}", msg),
             DiscoverError::Other(msg) => write!(f, "Error: {}", msg),
         }

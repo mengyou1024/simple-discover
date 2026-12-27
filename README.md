@@ -8,10 +8,11 @@
 - 📦 **自定义数据**：服务器可在响应中携带任意 JSON 格式的自定义数据
 - 🔄 **多端口容错**：支持多个端口（10001, 10010, 10100, 11000），防止端口被占用
 - ✅ **数据校验**：使用 CRC32 校验确保数据完整性
-- 📋 **可靠协议**：自定义应用层协议，解决 UDP 粘包和丢包问题
-- ⚙️ **高度可配置**：支持自定义组播地址、端口列表和元数据
-- 🖥️ **多网卡支持**：自动在所有网络接口上发送组播请求，适配多网卡环境
+- 📋 **可靠协议**：自定义应用层协议，CRC32 校验完整性，配合请求重发缓解 UDP 丢包
+- ⚙️ **高度可配置**：支持自定义组播地址、端口列表、重发间隔和元数据
+- 🖥️ **多网卡支持**：自动在所有网络接口上发送组播请求，适配多网卡环境；无可用非回环网卡时自动回退到回环单播
 - 🎯 **智能去重**：基于机器 UUID + 进程 PID 自动去重，避免本地重复发现同一实例；UUID 缺失时回退到 IP + 端口
+- 🛡️ **基础防护**：服务端内置按来源 IP 与全局限速，组播 TTL 固定为 1 仅限本地链路
 - 🔁 **可靠发现**：超时窗口内周期性重发请求，并持续接收每张网卡上的所有设备响应
 
 ## 📦 安装
@@ -149,7 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 客户端可以获取服务器返回的自定义数据，包括机器 UUID、进程 PID 和响应延迟：
 
-``rust
+```rust
 use simple_discover::DiscoverClient;
 use std::time::Duration;
 
@@ -243,6 +244,10 @@ async fn main() {
 | `multicast_addr` | `Ipv4Addr` | `224.0.0.100` | 组播地址 |
 | `ports` | `Vec<u16>` | `[10001, 10010, 10100, 11000]` | 监听的端口列表 |
 | `listen_addr` | `Ipv4Addr` | `0.0.0.0` (UNSPECIFIED) | 自定义监听地址（设置为 UNSPECIFIED 时自动选择） |
+| `include_loopback` | `bool` | `false` | 是否同时使用回环接口发现本机服务 |
+| `resend_interval` | `Duration` | `500ms` | 发现请求重发间隔，设为 0 表示只发送一次不重发 |
+| `rate_limit_per_source` | `u32` | `50` | 服务端每秒每个来源 IP 最大响应数，0 表示不限制 |
+| `rate_limit_global` | `u32` | `500` | 服务端每秒全局最大响应数，0 表示不限制 |
 
 使用 builder 模式配置：
 
@@ -250,7 +255,11 @@ async fn main() {
 let config = DiscoverConfig::new()
     .set_multicast_addr(Ipv4Addr::new(224, 0, 0, 200))
     .set_ports(vec![20001, 20010, 20100, 21000])
-    .set_listen_addr(Ipv4Addr::new(192, 168, 1, 100));
+    .set_listen_addr(Ipv4Addr::new(192, 168, 1, 100))
+    .set_include_loopback(false)
+    .set_resend_interval(Duration::from_millis(500))
+    .set_rate_limit_per_source(50)
+    .set_rate_limit_global(500);
 ```
 
 ### 服务器 API
@@ -279,6 +288,13 @@ let server = DiscoverServer::new()
 ```rust
 let server = DiscoverServer::with_config(config)
     .with_custom_data(serde_json::json!({"service": "my-app"}));
+```
+
+如果希望自行处理序列化或大小超限错误，可以使用 `try_with_custom_data()`：
+
+```rust
+let server = DiscoverServer::new()
+    .try_with_custom_data(serde_json::json!({"key": "value"}))?;
 ```
 
 #### 启动和停止
@@ -312,7 +328,9 @@ let client = DiscoverClient::with_config(config);
 let devices = client.discover(Duration::from_secs(5)).await?;
 ```
 
-在 `timeout` 窗口内，客户端会每隔 500ms 重发一次请求，并持续接收每张网卡上的全部响应，直到超时后统一去重返回。
+在 `timeout` 窗口内，客户端会按 `resend_interval`（默认 500ms）周期性重发请求，并持续接收每张网卡上的全部响应，直到超时后统一去重返回。
+
+如果环境中没有可用的非回环网卡（如只有 loopback 的容器/CI），客户端会自动回退到 `127.0.0.1` 单播发现本机服务；也可以通过 `set_include_loopback(true)` 在正常环境下额外启用回环接口。
 
 ### 数据结构
 
@@ -324,7 +342,7 @@ let devices = client.discover(Duration::from_secs(5)).await?;
 pub struct DiscoveredDevice {
     /// 设备 IP 地址
     pub ip: Ipv4Addr,
-    /// 自定义数据（如果服务器提供了的话，不包含 machine_uuid 和 pid）
+    /// 自定义数据（如果服务器提供了的话，即服务端 custom 字段的内容）
     pub data: Option<serde_json::Value>,
     /// 响应来源端口
     pub source_port: u16,
@@ -339,7 +357,7 @@ pub struct DiscoveredDevice {
 
 **字段说明**：
 - `ip`: 设备的 IP 地址
-- `data`: 用户自定义的业务数据（自动过滤掉内部的 `machine_uuid` 和 `pid` 字段）
+- `data`: 用户自定义的业务数据（即服务端 `custom` 字段的内容）
 - `source_port`: 服务器响应的源端口号
 - `machine_uuid`: 机器的唯一标识符（由 `machineid-rs` 库生成）
 - `pid`: 服务器进程的 ID
@@ -386,7 +404,7 @@ let data5 = json!(42);
 
 ## 🔧 协议设计
 
-为了解决 UDP 的粘包和丢包问题，simple-discover 使用了自定义的应用层协议：
+为了识别和校验 UDP 报文，simple-discover 使用了自定义的应用层协议（UDP 是面向报文的，本身不存在粘包；请求重发用于缓解丢包）：
 
 ### 协议头部结构
 
@@ -485,11 +503,11 @@ cargo run --example client
 1. **局域网限制**：仅适用于局域网（LAN）环境，依赖 UDP 组播支持
 2. **防火墙配置**：确保防火墙允许组播流量和配置的端口
 3. **跨子网限制**：组播通常不能跨越不同子网
-4. **数据大小**：单个响应报文（含 13 字节协议头及 `uuid`/`pid`/`custom` 包装）上限为 4096 字节，自定义数据过大时 `with_custom_data()` 会 panic，建议控制在几 KB 以内
-5. **安全性**：未提供加密或认证机制，仅适用于可信网络环境
-6. **序列化要求**：`with_custom_data()` 要求数据必须能成功序列化为 JSON，避免使用特殊浮点数（如 `NaN`、`Infinity`）
+4. **数据大小**：单个响应报文（含 13 字节协议头及 `uuid`/`pid`/`custom` 包装）上限为 1472 字节（适配 MTU 1500，避免 IP 分片），自定义数据通常可用约 1.3 KB；数据过大时 `with_custom_data()` 会 panic，也可使用 `try_with_custom_data()` 返回错误
+5. **安全性**：未提供加密或认证机制，仅适用于可信网络环境。服务端内置按来源 IP 与全局令牌桶限速（默认 50/s、500/s，可通过配置调整或设为 0 关闭），客户端组播 TTL 固定为 1 限制在本地链路，但仍无法完全阻止伪造源地址的请求
+6. **序列化要求**：`with_custom_data()` / `try_with_custom_data()` 要求数据必须能成功序列化为 JSON，避免使用特殊浮点数（如 `NaN`、`Infinity`）
 7. **机器 UUID**：使用 `machineid-rs` 库获取机器唯一标识符，在部分虚拟化环境中可能返回相同值
-8. **多网卡支持**：客户端会自动在所有可用的 IPv4 网络接口上发送组播请求，跳过回环地址
+8. **多网卡支持**：客户端会自动在所有可用的 IPv4 网络接口上发送组播请求，默认跳过回环地址；没有可用非回环网卡时会自动回退到回环单播，也可通过 `include_loopback` 主动开启
 
 ## 📄 许可证
 

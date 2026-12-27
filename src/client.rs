@@ -1,10 +1,10 @@
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use futures::future::join_all;
 use tokio::{
     net::UdpSocket,
     time::{Instant, sleep_until, timeout_at},
@@ -15,8 +15,14 @@ use crate::{
     decode_message, encode_request,
 };
 
-/// 发现请求的重发间隔
-const RESEND_INTERVAL: Duration = Duration::from_millis(500);
+struct ClientSocket {
+    socket: Arc<UdpSocket>,
+    /// 发送目标地址：普通网卡为组播地址，回环接口为本机单播地址
+    target_ip: Ipv4Addr,
+}
+
+/// 组播 TTL 固定为 1，限制在本链路内，避免跨子网传播
+const MULTICAST_TTL: u32 = 1;
 
 /// 设备发现客户端
 pub struct DiscoverClient {
@@ -46,40 +52,102 @@ impl DiscoverClient {
     /// # Returns
     /// `Vec<DiscoveredDevice>` - 发现到的设备列表（包含 IP 和可选的自定义数据）
     pub async fn discover(&self, timeout: Duration) -> crate::Result<Vec<DiscoveredDevice>> {
+        if self.config.ports.is_empty() {
+            return Err(DiscoverError::InvalidConfig(
+                "ports must not be empty".to_string(),
+            ));
+        }
+
         // 获取所有可用的 IPv4 网络接口
         let interfaces = local_ip_address::list_afinet_netifas()
             .map_err(|e| DiscoverError::Other(e.to_string()))?;
 
         // 为每个有效的 IPv4 接口创建 socket 并加入组播组
-        let mut sockets = Vec::new();
+        let mut sockets: Vec<ClientSocket> = Vec::new();
+        let mut seen_ips = HashSet::new();
 
         for (name, addr) in &interfaces {
             let IpAddr::V4(ip) = addr else {
                 continue;
             };
 
-            // 跳过回环地址
+            if !seen_ips.insert(*ip) {
+                log::debug!("Skipping duplicate interface IP: {}", ip);
+                continue;
+            }
+
             if ip.is_loopback() {
-                log::debug!("Skipping loopback interface: {}", name);
+                if !self.config.include_loopback {
+                    log::debug!("Skipping loopback interface: {}", name);
+                    continue;
+                }
+
+                // 回环地址使用单播，避免部分系统不支持回环组播
+                if let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(*ip, 0)).await {
+                    log::debug!("Using loopback interface {} ({}) with unicast", name, ip);
+                    sockets.push(ClientSocket {
+                        socket: Arc::new(socket),
+                        target_ip: *ip,
+                    });
+                }
                 continue;
             }
 
             // 绑定到指定接口的 IP
             let bind_addr = SocketAddrV4::new(*ip, 0);
-            if let Ok(socket) = UdpSocket::bind(bind_addr).await {
-                // 尝试加入组播组
-                if socket
-                    .join_multicast_v4(self.config.multicast_addr, *ip)
-                    .is_ok()
-                {
-                    log::debug!("Joined multicast group on interface {} ({})", name, ip);
-                    sockets.push(Arc::new(socket));
-                } else {
-                    log::warn!(
-                        "Failed to join multicast group on interface {} ({})",
+            match UdpSocket::bind(bind_addr).await {
+                Ok(socket) => {
+                    // 尝试加入组播组
+                    if socket
+                        .join_multicast_v4(self.config.multicast_addr, *ip)
+                        .is_ok()
+                    {
+                        if let Err(err) = socket.set_multicast_ttl_v4(MULTICAST_TTL) {
+                            log::debug!(
+                                "Failed to set multicast TTL on interface {} ({}): {}",
+                                name,
+                                ip,
+                                err
+                            );
+                        }
+                        log::debug!("Joined multicast group on interface {} ({})", name, ip);
+                        sockets.push(ClientSocket {
+                            socket: Arc::new(socket),
+                            target_ip: self.config.multicast_addr,
+                        });
+                    } else {
+                        log::warn!(
+                            "Failed to join multicast group on interface {} ({})",
+                            name,
+                            ip
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::debug!(
+                        "Failed to bind socket on interface {} ({}): {}",
                         name,
-                        ip
+                        ip,
+                        err
                     );
+                }
+            }
+        }
+
+        // 仅回环环境（如容器/CI）下自动回退到本机单播发现
+        if sockets.is_empty() {
+            match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await {
+                Ok(socket) => {
+                    log::debug!(
+                        "No non-loopback interface available, falling back to loopback unicast"
+                    );
+                    sockets.push(ClientSocket {
+                        socket: Arc::new(socket),
+                        target_ip: Ipv4Addr::LOCALHOST,
+                    });
+                }
+                Err(err) => {
+                    log::debug!("Failed to bind loopback socket: {}", err);
                 }
             }
         }
@@ -98,7 +166,7 @@ impl DiscoverClient {
         let last_send = Arc::new(Mutex::new(instant));
 
         // 首次发送请求
-        Self::send_requests(&sockets, &request_buf, &self.config).await;
+        Self::send_requests(&sockets, &request_buf, &self.config.ports).await;
         *last_send.lock().unwrap() = Instant::now();
 
         log::info!(
@@ -112,7 +180,8 @@ impl DiscoverClient {
         let ports = Arc::new(self.config.ports.clone());
         let mut join_handles = Vec::with_capacity(sockets.len());
 
-        for socket in sockets.iter().cloned() {
+        for entry in &sockets {
+            let socket = entry.socket.clone();
             let ports = ports.clone();
             let last_send = last_send.clone();
             let join_handle = tokio::spawn(async move {
@@ -123,22 +192,27 @@ impl DiscoverClient {
         }
 
         // 在超时窗口内周期性重发请求，降低 UDP 丢包导致的漏发现
-        let mut next_send = instant + RESEND_INTERVAL.min(timeout);
-        while next_send < deadline {
-            sleep_until(next_send).await;
-            if Instant::now() >= deadline {
-                break;
+        let resend_interval = self.config.resend_interval;
+        if !resend_interval.is_zero() {
+            let mut next_send = instant + resend_interval.min(timeout);
+            while next_send < deadline {
+                sleep_until(next_send).await;
+                if Instant::now() >= deadline {
+                    break;
+                }
+                Self::send_requests(&sockets, &request_buf, &self.config.ports).await;
+                *last_send.lock().unwrap() = Instant::now();
+                next_send = Instant::now() + resend_interval;
             }
-            Self::send_requests(&sockets, &request_buf, &self.config).await;
-            *last_send.lock().unwrap() = Instant::now();
-            next_send = Instant::now() + RESEND_INTERVAL;
         }
 
-        let mut devices = join_all(join_handles)
-            .await
-            .into_iter()
-            .flat_map(|result| result.unwrap_or_default())
-            .collect::<Vec<_>>();
+        let mut devices = Vec::new();
+        for handle in join_handles {
+            match handle.await {
+                Ok(mut found) => devices.append(&mut found),
+                Err(err) => log::warn!("Receive task failed: {}", err),
+            }
+        }
 
         // 去重：同一实例保留延迟最低的记录
         devices.sort_by(|a, b| {
@@ -153,18 +227,14 @@ impl DiscoverClient {
         Ok(devices)
     }
 
-    async fn send_requests(
-        sockets: &[Arc<UdpSocket>],
-        request_buf: &[u8],
-        config: &DiscoverConfig,
-    ) {
-        for socket in sockets {
-            for port in &config.ports {
-                let multiaddr = SocketAddrV4::new(config.multicast_addr, *port);
-                if let Err(err) = socket.send_to(request_buf, multiaddr).await {
-                    log::warn!(
+    async fn send_requests(sockets: &[ClientSocket], request_buf: &[u8], ports: &[u16]) {
+        for entry in sockets {
+            for port in ports {
+                let target = SocketAddrV4::new(entry.target_ip, *port);
+                if let Err(err) = entry.socket.send_to(request_buf, target).await {
+                    log::debug!(
                         "Failed to send request via {:?}: {}",
-                        socket.local_addr(),
+                        entry.socket.local_addr(),
                         err
                     );
                 }
@@ -225,7 +295,7 @@ fn parse_response(
     let (msg_type, json) = match decode_message(received_data) {
         Ok(message) => message,
         Err(err) => {
-            log::warn!("Received invalid message from {}: {}", src, err);
+            log::debug!("Received invalid message from {}: {}", src, err);
             return None;
         }
     };
@@ -241,7 +311,7 @@ fn parse_response(
     let source_port = src_addr.port();
 
     if !ports.contains(&source_port) {
-        log::warn!("Received response from unexpected port: {}", source_port);
+        log::debug!("Received response from unexpected port: {}", source_port);
         return None;
     }
 
@@ -261,8 +331,9 @@ fn parse_response(
         // 提取 pid
         if let Some(pid_val) = data_obj.get("pid")
             && let Some(pid_num) = pid_val.as_u64()
+            && let Ok(pid_num) = u32::try_from(pid_num)
         {
-            pid = Some(pid_num as u32);
+            pid = Some(pid_num);
         }
 
         // 提取 custom 字段（用户自定义数据）
