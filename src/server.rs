@@ -2,10 +2,10 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use machineid_rs::{Encryption, HWIDComponent, IdBuilder};
@@ -32,6 +32,60 @@ async fn get_available_socket(ports: &[u16], listen_addr: Ipv4Addr) -> crate::Re
         }
     }
     Err(DiscoverError::NoAvailablePort)
+}
+
+/// 组播刷新间隔的最小值，防止 0 值导致定时器空转
+const MIN_REJOIN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 在所有非回环 IPv4 接口上强制刷新组播成员关系。
+///
+/// 关键点：先 leave 再 join。仅对已加入的组重复 join 不会触发 IGMP Report，
+/// 必须先 leave 才能通过后续 join 重发 Report，用于修复：
+/// - 交换机 IGMP snooping 无 querier 时组被剪枝；
+/// - 网卡复位/禁用重启后 OS 层成员关系丢失；
+/// - 接口 IP 变化（DHCP 重分配）后新接口未加组；
+/// - 程序启动时网络未就绪导致的初始 join 失败（后续 tick 自动补上）。
+///
+/// 单个接口的 join 失败会被忽略，下一个刷新周期自动重试。
+fn rejoin_multicast(socket: &UdpSocket, multicast_addr: Ipv4Addr) {
+    let Ok(interfaces) = local_ip_address::list_afinet_netifas() else {
+        log::warn!("rejoin_multicast: failed to list network interfaces");
+        return;
+    };
+
+    for (_, addr) in interfaces {
+        let IpAddr::V4(ip) = addr else {
+            continue;
+        };
+
+        // 回环接口不参与组播发现
+        if ip.is_loopback() {
+            continue;
+        }
+
+        let _ = socket.leave_multicast_v4(multicast_addr, ip);
+        match socket.join_multicast_v4(multicast_addr, ip) {
+            Ok(_) => log::debug!("re-joined multicast group {} on {}", multicast_addr, ip),
+            Err(err) => {
+                log::debug!(
+                    "join multicast group {} on {} failed: {}",
+                    multicast_addr,
+                    ip,
+                    err
+                )
+            }
+        }
+    }
+}
+
+/// 任务退出守卫：无论接收循环如何结束（正常停止、panic、future 被 drop），
+/// 都复位 started 标志，使调用方可以重新 start()，避免服务永久失联
+struct StartedGuard(Arc<AtomicBool>);
+
+impl Drop for StartedGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 获取机器 UUID
@@ -229,7 +283,7 @@ pub struct DiscoverServer {
     custom_data: Option<serde_json::Value>,
     machine_uuid: OnceLock<Option<String>>,
     pid: u32,
-    started: AtomicBool,
+    started: Arc<AtomicBool>,
 }
 
 impl Drop for DiscoverServer {
@@ -258,7 +312,7 @@ impl DiscoverServer {
             custom_data: None,
             machine_uuid: OnceLock::new(),
             pid: get_pid(),
-            started: AtomicBool::new(false),
+            started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -330,25 +384,18 @@ impl DiscoverServer {
 
         let socket = get_available_socket(&self.config.ports, self.config.listen_addr).await?;
 
-        for (_, addr) in local_ip_address::list_afinet_netifas()
-            .map_err(|e| DiscoverError::Other(e.to_string()))?
-        {
-            let IpAddr::V4(addr) = addr else {
-                continue;
-            };
+        // 初始加入组播。失败（如启动时网络未就绪）不再致命，
+        // 接收循环内的定期刷新会随网络恢复自动补上
+        //
+        // 故障注入：跳过初始 join，复现"启动时网络未就绪"的现场状态，
+        // 用于对比测试定期刷新的自愈能力
+        #[cfg(test)]
+        let skip_initial_join = self.config.fault_skip_initial_join;
+        #[cfg(not(test))]
+        let skip_initial_join = false;
 
-            // 回环地址通过单播发现，无需加入组播组
-            if addr.is_loopback() {
-                continue;
-            }
-
-            // 加入组播
-            if socket
-                .join_multicast_v4(self.config.multicast_addr, addr)
-                .is_err()
-            {
-                log::warn!("Failed to join multicast group, ip: {}", addr);
-            }
+        if !skip_initial_join {
+            rejoin_multicast(&socket, self.config.multicast_addr);
         }
 
         // 响应内容与请求无关，预先编码一次即可
@@ -364,15 +411,29 @@ impl DiscoverServer {
         let multicast_addr = self.config.multicast_addr;
         let rate_limit_per_source = self.config.rate_limit_per_source;
         let rate_limit_global = self.config.rate_limit_global;
+        let rejoin_interval = self.config.rejoin_interval.max(MIN_REJOIN_INTERVAL);
+        let started = self.started.clone();
 
         Ok(tokio::spawn(async move {
+            // 任务退出（含 panic）后复位 started，允许调用方重新 start()
+            let _started_guard = StartedGuard(started);
+
             // 使用较大的缓冲区以支持自定义数据
             let mut buf = [0u8; PROTOCOL_BUFFER_SIZE];
             let mut rate_limiter =
                 RateLimiter::new(rate_limit_per_source, rate_limit_global, Instant::now());
+
+            let mut rejoin = tokio::time::interval(rejoin_interval);
+            // 跳过立即触发的首个 tick（初始 join 已在 start_inner 完成）
+            rejoin.reset();
+            rejoin.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             loop {
                 tokio::select! {
                     _ = cancellation_token.cancelled() => break,
+                    // 定期强制刷新组播成员关系（leave+join 重发 IGMP Report），
+                    // 自愈网络状态丢失，无需重启进程
+                    _ = rejoin.tick() => rejoin_multicast(&socket, multicast_addr),
                     result = socket.recv_from(&mut buf) => {
                         log::debug!("recv {:?}", result);
                         if let Ok((len, src)) = result {

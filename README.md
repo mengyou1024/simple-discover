@@ -14,6 +14,7 @@
 - 🎯 **智能去重**：基于机器 UUID + 进程 PID 自动去重，避免本地重复发现同一实例；UUID 缺失时回退到 IP + 端口
 - 🛡️ **基础防护**：服务端内置按来源 IP 与全局限速，组播 TTL 固定为 1 仅限本地链路
 - 🔁 **可靠发现**：超时窗口内周期性重发请求，并持续接收每张网卡上的所有设备响应
+- 🩹 **组播自愈**：服务端周期性强制重新加入组播组（leave+join 触发 IGMP Report），网卡复位、网络重插、交换机 IGMP 剪枝、启动时网络未就绪等场景下自动恢复可发现性，无需重启进程；接收任务异常退出后亦可直接重新 `start()`
 
 ## 📦 安装
 
@@ -248,6 +249,7 @@ async fn main() {
 | `resend_interval` | `Duration` | `500ms` | 发现请求重发间隔，设为 0 表示只发送一次不重发 |
 | `rate_limit_per_source` | `u32` | `50` | 服务端每秒每个来源 IP 最大响应数，0 表示不限制 |
 | `rate_limit_global` | `u32` | `500` | 服务端每秒全局最大响应数，0 表示不限制 |
+| `rejoin_interval` | `Duration` | `30s` | 服务端组播成员关系刷新间隔（自愈），最小生效值 100ms |
 
 使用 builder 模式配置：
 
@@ -259,7 +261,8 @@ let config = DiscoverConfig::new()
     .set_include_loopback(false)
     .set_resend_interval(Duration::from_millis(500))
     .set_rate_limit_per_source(50)
-    .set_rate_limit_global(500);
+    .set_rate_limit_global(500)
+    .set_rejoin_interval(Duration::from_secs(30));
 ```
 
 ### 服务器 API

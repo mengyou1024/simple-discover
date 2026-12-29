@@ -14,6 +14,7 @@ A lightweight service discovery library based on Rust, using UDP multicast to im
 - 🎯 **Smart Deduplication**: Automatically deduplicates based on machine UUID + process PID, avoiding duplicate discovery of local instances; falls back to IP + source port when UUID/PID is missing
 - 🛡️ **Basic Protection**: Built-in per-source and global rate limiting on the server; multicast TTL is fixed at 1 to stay within the local link
 - 🔁 **Reliable Discovery**: Periodically resends requests within the timeout window and collects all responses on every network interface
+- 🩹 **Multicast Self-Healing**: The server periodically force-rejoins the multicast group (leave+join to re-trigger IGMP Report), automatically recovering discoverability after NIC resets, cable replugs, switch IGMP snooping pruning, or boot-before-network — no process restart needed; the receive task can also be re-`start()`ed after an abnormal exit
 
 ## 📦 Installation
 
@@ -247,6 +248,7 @@ The `DiscoverConfig` struct contains the following configurable items:
 | `resend_interval` | `Duration` | `500ms` | Resend interval for discovery requests; set to 0 to disable resending |
 | `rate_limit_per_source` | `u32` | `50` | Maximum responses per second per source IP on the server; 0 disables the limit |
 | `rate_limit_global` | `u32` | `500` | Maximum global responses per second on the server; 0 disables the limit |
+| `rejoin_interval` | `Duration` | `30s` | Server multicast membership refresh interval (self-healing); minimum effective value is 100ms |
 
 Configure using builder pattern:
 
@@ -258,7 +260,8 @@ let config = DiscoverConfig::new()
     .set_include_loopback(false)
     .set_resend_interval(Duration::from_millis(500))
     .set_rate_limit_per_source(50)
-    .set_rate_limit_global(500);
+    .set_rate_limit_global(500)
+    .set_rejoin_interval(Duration::from_secs(30));
 ```
 
 ### Server API

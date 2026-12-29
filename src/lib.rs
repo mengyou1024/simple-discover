@@ -14,6 +14,8 @@ const DEFAULT_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 100);
 const DEFAULT_DISCOVER_PORT: &[u16] = &[10001, 10010, 10100, 11000];
 /// 默认发现请求重发间隔
 const DEFAULT_RESEND_INTERVAL: Duration = Duration::from_millis(500);
+/// 默认服务端组播成员关系刷新间隔
+const DEFAULT_REJOIN_INTERVAL: Duration = Duration::from_secs(30);
 /// 默认每来源 IP 每秒最大响应数
 const DEFAULT_RATE_LIMIT_PER_SOURCE: u32 = 50;
 /// 默认全局每秒最大响应数
@@ -51,6 +53,13 @@ pub struct DiscoverConfig {
     pub rate_limit_per_source: u32,
     /// 服务端每秒全局最大响应数，0 表示不限制
     pub rate_limit_global: u32,
+    /// 服务端组播成员关系刷新间隔（自愈网卡复位/组播被交换机剪枝等状态丢失）。
+    /// 过小会无谓地多发 IGMP 报文，过大则故障恢复变慢；实际生效值不小于 100ms
+    pub rejoin_interval: Duration,
+    /// 故障注入：跳过服务端初始加入组播组，模拟"程序启动时网络未就绪/
+    /// 网卡复位导致成员关系丢失"的状态。仅测试构建可用
+    #[cfg(test)]
+    pub fault_skip_initial_join: bool,
 }
 
 impl Default for DiscoverConfig {
@@ -63,6 +72,9 @@ impl Default for DiscoverConfig {
             resend_interval: DEFAULT_RESEND_INTERVAL,
             rate_limit_per_source: DEFAULT_RATE_LIMIT_PER_SOURCE,
             rate_limit_global: DEFAULT_RATE_LIMIT_GLOBAL,
+            rejoin_interval: DEFAULT_REJOIN_INTERVAL,
+            #[cfg(test)]
+            fault_skip_initial_join: false,
         }
     }
 }
@@ -112,6 +124,12 @@ impl DiscoverConfig {
     /// 设置服务端每秒全局最大响应数，0 表示不限制
     pub fn set_rate_limit_global(mut self, limit: u32) -> Self {
         self.rate_limit_global = limit;
+        self
+    }
+
+    /// 设置服务端组播成员关系刷新间隔
+    pub fn set_rejoin_interval(mut self, interval: Duration) -> Self {
+        self.rejoin_interval = interval;
         self
     }
 }

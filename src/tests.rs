@@ -147,6 +147,56 @@ async fn test_discover_without_resend() {
 }
 
 #[tokio::test]
+async fn test_discover_with_periodic_rejoin() {
+    // 刷新间隔设为下限附近，让接收循环在发现窗口内至少执行多次 leave+join，
+    // 验证定期刷新不会破坏正常应答（即自愈路径本身无副作用）
+    let config = test_config(7).set_rejoin_interval(Duration::from_millis(100));
+    let server = DiscoverServer::with_config(config.clone());
+    let client = DiscoverClient::with_config(config);
+
+    let handle = server.start().await.unwrap();
+    // 跨过至少两个刷新周期再发起发现
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let devices = client.discover(Duration::from_secs(2)).await.unwrap();
+    server.stop();
+    let _ = handle.await;
+
+    assert!(
+        devices
+            .iter()
+            .any(|device| device.pid == Some(std::process::id()))
+    );
+}
+
+// ===== 与 simple-discover-baseline（3.2.0）test_membership_loss_never_recovers_without_restart
+// 成对的对比测试：注入完全相同的故障，验证 3.3.0 无需重启即可自愈 =====
+
+#[tokio::test]
+async fn test_membership_loss_self_heals_without_restart() {
+    // tag 8 与基线工程成对；tag 不同端口/组播地址避免与 7 的测试互扰
+    let mut config = test_config(8).set_rejoin_interval(Duration::from_millis(100));
+    config.fault_skip_initial_join = true;
+
+    let server = DiscoverServer::with_config(config.clone());
+    let handle = server.start().await.unwrap();
+    let client = DiscoverClient::with_config(config);
+
+    // 等待若干个刷新周期（不做任何 stop/start/重启操作）
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let devices = client.discover(Duration::from_secs(2)).await.unwrap();
+    assert!(
+        devices
+            .iter()
+            .any(|device| device.pid == Some(std::process::id())),
+        "修复失效：初始 join 失败后，定期刷新应在 ~100ms 内自动补上组播成员关系"
+    );
+
+    server.stop();
+    let _ = handle.await;
+}
+
+#[tokio::test]
 async fn test_discover_empty_ports_fails() {
     let config = DiscoverConfig::new().set_ports(Vec::<u16>::new());
     let client = DiscoverClient::with_config(config);
