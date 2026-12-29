@@ -15,9 +15,9 @@ async fn main() {
     // use simple_discover::DiscoverConfig;
 
     // let config = DiscoverConfig::new()
-    //     .set_multicast_addr(Ipv4Addr::new(224, 0, 0, 200))
-    //     .set_ports(vec![20001, 20010, 20100])
-    //     .set_listen_addr(Ipv4Addr::new(192, 168, 1, 50)); // 设置自定义监听地址
+    //     .multicast_addr(Ipv4Addr::new(239, 1, 1, 20))
+    //     .ports(vec![20001, 20010, 20100])
+    //     .include_loopback(true); // 同时通过回环接口发现本机服务
     // let client = DiscoverClient::with_config(config);
     // let devices = client.discover(Duration::from_secs(5)).await.unwrap();
 

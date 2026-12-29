@@ -9,12 +9,12 @@ A lightweight service discovery library based on Rust, using UDP multicast to im
 - 🔄 **Multi-port Fault Tolerance**: Supports multiple ports (10001, 10010, 10100, 11000) to prevent port occupation issues
 - ✅ **Data Validation**: Uses CRC32 checksums to ensure data integrity
 - 📋 **Reliable Protocol**: Custom application-layer protocol with CRC32 integrity checks and request retries to mitigate UDP packet loss
-- ⚙️ **Highly Configurable**: Supports custom multicast addresses, port lists, resend intervals, and metadata
-- 🖥️ **Multi-NIC Support**: Automatically sends multicast requests on all network interfaces; falls back to loopback unicast when no non-loopback interface is available
-- 🎯 **Smart Deduplication**: Automatically deduplicates based on machine UUID + process PID, avoiding duplicate discovery of local instances; falls back to IP + source port when UUID/PID is missing
-- 🛡️ **Basic Protection**: Built-in per-source and global rate limiting on the server; multicast TTL is fixed at 1 to stay within the local link
+- ⚙️ **Minimal Configuration**: Only four settings are exposed — multicast address, port list, loopback usage, and machine-identity broadcast; resend cadence, multicast refresh, and rate limiting are fixed to safe defaults for zero-friction out-of-box use
+- 🖥️ **Multi-NIC Support**: Automatically sends multicast requests on all network interfaces, explicitly pinning each interface's multicast egress (IP_MULTICAST_IF); falls back to loopback unicast (local-only, with a warning) when no non-loopback interface is available or all of them fail to bind
+- 🎯 **Smart Deduplication**: Automatically deduplicates based on machine UUID + process PID + source port, distinguishing multiple service instances within one process; falls back to PID + IP + source port when the UUID is missing
+- 🛡️ **Basic Protection**: Built-in per-source and global rate limiting on the server; multicast TTL is fixed at 1 to stay within the local link; client response collection is capped and requests resend at a fixed safe interval; machine identity broadcast can be disabled (privacy opt-out)
 - 🔁 **Reliable Discovery**: Periodically resends requests within the timeout window and collects all responses on every network interface
-- 🩹 **Multicast Self-Healing**: The server periodically force-rejoins the multicast group (leave+join to re-trigger IGMP Report), automatically recovering discoverability after NIC resets, cable replugs, switch IGMP snooping pruning, or boot-before-network — no process restart needed; the receive task can also be re-`start()`ed after an abnormal exit
+- 🩹 **Multicast Self-Healing**: The server periodically force-rejoins the multicast group (leave+join to re-trigger IGMP Report), automatically recovering discoverability after NIC resets, cable replugs, switch IGMP snooping pruning, or boot-before-network — no process restart needed; when membership is missing, retries back off exponentially starting at 1s before returning to the steady interval; if the receive task panics or hits persistent receive errors, a supervisor automatically rebuilds the socket and rejoins the group, with exponential cooldown backoff on repeated fast failures and no caller intervention required
 
 ## 📦 Installation
 
@@ -22,7 +22,7 @@ Add dependencies to `Cargo.toml`:
 
 ```toml
 [dependencies]
-simple-discover = "*"
+simple-discover = "4"
 serde_json = "*"
 tokio = { version = "*", features = ["full"] }
 ```
@@ -43,14 +43,12 @@ use tokio::signal;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
     
-    let server = DiscoverServer::new();
-    let handle = server.start().await?;
+    let running = DiscoverServer::new().start().await?;
     
     println!("Server is running. Press Ctrl+C to stop.");
     signal::ctrl_c().await?;
     
-    server.stop();
-    let _ = handle.await;
+    running.stop().await;
     Ok(())
 }
 ```
@@ -103,14 +101,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     
     let server = DiscoverServer::new()
-        .with_custom_data(custom_data);
+        .with_custom_data(custom_data)?;
     
-    let handle = server.start().await?;
-    println!("Server is running with custom data.");
+    let running = server.start().await?;
+    println!("Server is running with custom data. Press Ctrl+C to stop.");
     
     signal::ctrl_c().await?;
-    server.stop();
-    let _ = handle.await;
+    running.stop().await;
     Ok(())
 }
 ```
@@ -130,19 +127,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     
     // Custom network configuration
     let config = DiscoverConfig::new()
-        .set_multicast_addr(Ipv4Addr::new(224, 0, 0, 200))
-        .set_ports(vec![20001, 20010, 20100])
-        .set_listen_addr(Ipv4Addr::new(192, 168, 1, 100));
+        .multicast_addr(Ipv4Addr::new(239, 1, 1, 20))
+        .ports(vec![20001, 20010, 20100])
+        .include_loopback(false);
     
     // Create server with custom data
     let server = DiscoverServer::with_config(config)
         .with_custom_data(json!({
             "service": "my-app",
             "port": 8080
-        }));
+        }))?;
     
-    let handle = server.start().await?;
-    handle.await?;
+    let running = server.start().await?;
+    println!("Server running with custom configuration.");
+    
+    // ...the service keeps running until you need to stop it:
+    running.stop().await;
     Ok(())
 }
 ```
@@ -168,6 +168,7 @@ async fn main() {
         println!("Device {}:", i + 1);
         println!("  IP: {}", device.ip);
         println!("  Port: {}", device.source_port);
+        println!("  Latency: {} ms", device.latency_ms);
         
         if let Some(uuid) = &device.machine_uuid {
             println!("  Machine UUID: {}", uuid);
@@ -227,42 +228,44 @@ The server response payload uses a nested structure:
 Where the `custom` field contains user-defined data and can be `null`.
 
 **Smart Deduplication**:
-- The client automatically deduplicates based on `machine_uuid` + `pid`, keeping the record with the lowest latency
-- The same process instance on the same machine is discovered only once
-- Supports running multiple different process instances on the same machine
-- Falls back to `IP + response source port` when machine UUID or PID is missing, avoiding cross-machine merging
+- The client automatically deduplicates based on `machine_uuid` + `pid` + `source_port`, keeping the record with the lowest latency
+- The same service instance (same process, same port) is discovered only once; responses across NICs are merged automatically
+- Supports multiple different processes on the same machine, and multiple service instances within one process (bound to different ports)
+- Falls back to `IP + response source port` when machine UUID is missing
+- Known limitation: cloned VMs/containers may produce identical UUIDs and PIDs, in which case different machines can be merged (see Consideration 7)
 - Enabled by default, no configuration required
 
 ## 📖 API Reference
 
 ### Configuration Options
 
-The `DiscoverConfig` struct contains the following configurable items:
+`DiscoverConfig` exposes only the four commonly used settings below; all other behaviors are fixed to safe defaults:
 
-| Field | Type | Default Value | Description |
-|-------|------|---------------|-------------|
-| `multicast_addr` | `Ipv4Addr` | `224.0.0.100` | Multicast address |
-| `ports` | `Vec<u16>` | `[10001, 10010, 10100, 11000]` | List of listening ports |
-| `listen_addr` | `Ipv4Addr` | `0.0.0.0` (UNSPECIFIED) | Custom listen address (automatically selected when set to UNSPECIFIED) |
-| `include_loopback` | `bool` | `false` | Whether to also use the loopback interface to discover local services |
-| `resend_interval` | `Duration` | `500ms` | Resend interval for discovery requests; set to 0 to disable resending |
-| `rate_limit_per_source` | `u32` | `50` | Maximum responses per second per source IP on the server; 0 disables the limit |
-| `rate_limit_global` | `u32` | `500` | Maximum global responses per second on the server; 0 disables the limit |
-| `rejoin_interval` | `Duration` | `30s` | Server multicast membership refresh interval (self-healing); minimum effective value is 100ms |
+| Setter | Type | Default Value | Description |
+|--------|------|---------------|-------------|
+| `multicast_addr` | `Ipv4Addr` | `239.1.1.10` | Multicast address (must be a multicast address; validated at start/discover; defaults to administratively scoped 239.0.0.0/8, avoiding the reserved 224.0.0.x control range) |
+| `ports` | `Vec<u16>` | `[10001, 10010, 10100, 11000]` | List of listening ports (must be non-empty and contain no 0; validated at start/discover); each server instance occupies one available port, so the number of server instances on a single machine cannot exceed the list length |
+| `include_loopback` | `bool` | `false` | Whether the client also uses the loopback interface to discover local services (when no non-loopback interface exists it already falls back to loopback unicast automatically, so this is not required) |
+| `broadcast_machine_id` | `bool` | `true` | Whether to broadcast machine identity; false is a privacy opt-out — no hardware query, uuid becomes a one-time random instance ID (no machine information) and pid is null; cross-NIC deduplication still works (see Considerations 7/10) |
 
-Configure using builder pattern:
+Fixed internal behaviors (not configurable): discovery requests resend every 500ms; the server force-refreshes multicast membership (leave+join to re-trigger an IGMP Report) every 30s, with fast retries starting at 1s and backing off exponentially until the first successful join; server responses are rate-limited at 50/s per source and 500/s globally.
+
+Configure using chained setters:
 
 ```rust
+use std::net::Ipv4Addr;
+use simple_discover::DiscoverConfig;
+
 let config = DiscoverConfig::new()
-    .set_multicast_addr(Ipv4Addr::new(224, 0, 0, 200))
-    .set_ports(vec![20001, 20010, 20100, 21000])
-    .set_listen_addr(Ipv4Addr::new(192, 168, 1, 100))
-    .set_include_loopback(false)
-    .set_resend_interval(Duration::from_millis(500))
-    .set_rate_limit_per_source(50)
-    .set_rate_limit_global(500)
-    .set_rejoin_interval(Duration::from_secs(30));
+    .multicast_addr(Ipv4Addr::new(239, 1, 1, 20))
+    .ports(vec![20001, 20010, 20100, 21000])
+    .include_loopback(false)
+    .broadcast_machine_id(true);
 ```
+
+All `DiscoverConfig` fields are private; construct it only via `DiscoverConfig::new()` (or `Default::default()`) plus setters. Adding new settings or adjusting the fixed internal values later will not break existing construction code.
+
+`start()` / `discover()` validate the configuration: the port list must be non-empty and contain no 0, and `multicast_addr` must be a multicast address (224.0.0.0–239.255.255.255); otherwise they return `DiscoverError::InvalidConfig` instead of failing silently.
 
 ### Server API
 
@@ -274,41 +277,45 @@ let server = DiscoverServer::new();
 
 // Using custom configuration
 let config = DiscoverConfig::new()
-    .set_multicast_addr(Ipv4Addr::new(224, 0, 0, 200));
+    .multicast_addr(Ipv4Addr::new(224, 0, 0, 200));
 let server = DiscoverServer::with_config(config);
 ```
 
 #### Setting Custom Data
 
+`with_custom_data()` returns `Result<Self>`: it returns `DiscoverError::InvalidConfig` when the data cannot be serialized to JSON or the encoded full response exceeds the 1472-byte limit — it never panics.
+
+The method is pure CPU work (serialization + length check) and **does not query hardware information synchronously**: the length check estimates the uuid with a fixed-length placeholder (SHA256 hex = 64 chars, an upper bound), so the actual response is never longer. The real machine fingerprint is fetched lazily inside `start()` on the blocking thread pool, so calling it from an async context is safe.
+
 ```rust
 let server = DiscoverServer::new()
-    .with_custom_data(serde_json::json!({"key": "value"}));
+    .with_custom_data(serde_json::json!({"key": "value"}))?;
 ```
 
 Or combined with configuration:
 
 ```rust
 let server = DiscoverServer::with_config(config)
-    .with_custom_data(serde_json::json!({"service": "my-app"}));
-```
-
-Use `try_with_custom_data()` if you prefer handling serialization or size-limit errors yourself:
-
-```rust
-let server = DiscoverServer::new()
-    .try_with_custom_data(serde_json::json!({"key": "value"}))?;
+    .with_custom_data(serde_json::json!({"service": "my-app"}))?;
 ```
 
 #### Starting and Stopping
 
-```rust
-// Start the server (each server instance can only be started once; a second call returns AlreadyStarted)
-let handle = server.start().await?;
+`start()` consumes the builder and returns a `RunningServer` handle (double-start is prevented at compile time):
 
-// Stop the server
-server.stop();
-let _ = handle.await;
+```rust
+// Start the server and obtain the running handle
+let running = server.start().await?;
+
+// Graceful stop: signal the background task and wait for it to exit
+running.stop().await;
 ```
+
+`RunningServer` behavior:
+
+- `stop().await`: graceful stop; waits for the background task (including multicast refresh/supervision loops) to fully exit, releasing the port
+- Dropping directly (without calling `stop`): also signals the service to stop, but does not wait for the task to exit
+- To "restart": stop, then build a new `DiscoverServer` from the same configuration and `start()` again
 
 ### Client API
 
@@ -320,7 +327,7 @@ let client = DiscoverClient::new();
 
 // Using custom configuration
 let config = DiscoverConfig::new()
-    .set_multicast_addr(Ipv4Addr::new(224, 0, 0, 200));
+    .multicast_addr(Ipv4Addr::new(224, 0, 0, 200));
 let client = DiscoverClient::with_config(config);
 ```
 
@@ -330,9 +337,9 @@ let client = DiscoverClient::with_config(config);
 let devices = client.discover(Duration::from_secs(5)).await?;
 ```
 
-Within the `timeout` window, the client resends requests at `resend_interval` (500ms by default) and keeps collecting all responses on every network interface until timeout, then deduplicates and returns them.
+Within the `timeout` window, the client resends requests at a fixed internal interval of 500ms and keeps collecting all responses on every network interface until timeout, then deduplicates and returns them.
 
-If no non-loopback interface is available (for example in a loopback-only container/CI), the client automatically falls back to `127.0.0.1` unicast discovery for local services. You can also set `set_include_loopback(true)` to explicitly enable loopback discovery.
+If no non-loopback interface is available (for example in a loopback-only container/CI), or non-loopback interfaces exist but all their sockets fail to bind (logged as a warning), the client automatically falls back to `127.0.0.1` unicast discovery — local services only, remote devices will not be found. You can also set `include_loopback(true)` to explicitly enable the loopback path.
 
 ### Data Structures
 
@@ -341,6 +348,7 @@ If no non-loopback interface is available (for example in a loopback-only contai
 The struct returned after the client discovers devices:
 
 ```rust
+#[non_exhaustive]
 pub struct DiscoveredDevice {
     /// Device IP address
     pub ip: Ipv4Addr,
@@ -348,11 +356,16 @@ pub struct DiscoveredDevice {
     pub data: Option<serde_json::Value>,
     /// Response source port
     pub source_port: u16,
-    /// Machine UUID (used to uniquely identify physical machines)
+    /// Machine identifier (by default a fingerprint of hardware/software components,
+    /// changed by renaming the machine or upgrading the OS, so not stable across time;
+    /// a one-time random instance ID when the server disables identity broadcast;
+    /// None if retrieval fails)
     pub machine_uuid: Option<String>,
-    /// Process ID (used to distinguish different processes on the same machine)
+    /// Process ID (used to distinguish different processes on the same machine; None when
+    /// the server disables identity broadcast)
     pub pid: Option<u32>,
-    /// Response latency in milliseconds
+    /// Response latency in milliseconds: time since the most recent probe was sent;
+    /// with resending enabled, a lower-bound estimate of the actual latency
     pub latency_ms: u32,
 }
 ```
@@ -361,15 +374,15 @@ pub struct DiscoveredDevice {
 - `ip`: Device IP address
 - `data`: User-defined business data (the contents of the server's `custom` field)
 - `source_port`: Server response source port number
-- `machine_uuid`: Machine unique identifier (generated by `machineid-rs` library)
-- `pid`: Server process ID
-- `latency_ms`: Latency from sending request to receiving response (in milliseconds)
+- `machine_uuid`: Machine identifier. By default a fingerprint generated by `machineid-rs` from hardware/software components (a configuration snapshot — renaming the machine, upgrading the OS, or changing hardware alters it, so it is not stable across time); when the server disables identity broadcast it becomes a one-time random instance ID; None if retrieval fails
+- `pid`: Server process ID; None when the server disables identity broadcast
+- `latency_ms`: Time from the most recent probe send to receiving the response (in milliseconds). With resending enabled, a response may correspond to an earlier request, so this is a lower-bound estimate of the actual latency
 
 **Smart Deduplication Mechanism**:
-- The client deduplicates by default using the `(machine_uuid, pid)` combination; when either is missing it falls back to `(ip, source_port)`
+- The client deduplicates by default using the `(machine_uuid, pid, source_port)` combination; when UUID is missing it falls back to `(ip, source_port)`
 - For the same instance, keeps the record with the lowest latency
-- Ensures the same process instance on the same machine appears only once
-- Supports device discovery in multi-NIC environments
+- Ensures each service instance appears only once; multiple service instances within one process (different ports) are kept separately
+- Supports device discovery in multi-NIC environments (responses of one instance share the same source port across NICs and are merged)
 
 ### Custom Data Format
 
@@ -464,8 +477,8 @@ Response without custom data:
 ```
 
 **Field Descriptions**:
-- `uuid`: Machine unique identifier (SHA256 hash, e.g., `f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9`, may be null if retrieval fails)
-- `pid`: Server process ID (always present)
+- `uuid`: Machine unique identifier (SHA256 hash, e.g., `f1323b1f5db498fe67f48a6b93cdb1596061537af869f05c4397e0dab7c5d9c9`, may be null if retrieval fails; a one-time random instance ID when the server disables identity broadcast)
+- `pid`: Server process ID (null when the server disables identity broadcast)
 - `custom`: User-defined business data (can be null)
 
 **Design Advantages**:
@@ -475,10 +488,18 @@ Response without custom data:
 
 ### Design Principles
 
-1. **Simplicity**: Removed redundant Version field to reduce protocol overhead
+1. **Simplicity**: The header is only 13 bytes with no redundant fields, minimizing protocol overhead
 2. **Separation of Concerns**: Message type is managed by the Type field in the Header, Payload only carries business data
 3. **Structured**: Uses a unified nested structure (uuid + pid + custom) for easy extension and parsing
-4. **Reliability**: Ensures data integrity through CRC32 checksums
+4. **Reliability**: Ensures Payload integrity through CRC32 checksums
+
+### Protocol Limitations (frozen at the byte level)
+
+The format is locked by golden-byte tests, so the following limitations cannot be fixed within the existing format — see Considerations 11/12:
+
+- **CRC32 covers the Payload only**, not the header: bit flips in the Type/Length fields are undetectable
+- **No version field**: implementations cannot negotiate; evolution requires new Type values or a new Magic
+- **No request-response correlation** (requests carry no payload or transaction ID): responses can be forged and injected by any host on the LAN
 
 ## 🧪 Running Examples
 
@@ -505,11 +526,15 @@ cargo run --example client
 1. **LAN Limitation**: Only applicable to LAN environments, relies on UDP multicast support
 2. **Firewall Configuration**: Ensure firewalls allow multicast traffic and configured ports
 3. **Cross-subnet Limitation**: Multicast typically cannot cross different subnets
-4. **Data Size**: A single response packet (including the 13-byte protocol header and the `uuid`/`pid`/`custom` wrapper) is limited to 1472 bytes (safe for MTU 1500, avoiding IP fragmentation), leaving about 1.3 KB for custom data; `with_custom_data()` panics when exceeded, or use `try_with_custom_data()` to handle the error
-5. **Security**: No encryption or authentication mechanisms provided, only suitable for trusted network environments. The server includes built-in per-source IP and global token-bucket rate limiting (default 50/s and 500/s, configurable or disabled with 0), and client multicast TTL is fixed at 1 to stay within the local link; spoofed-source requests cannot be fully prevented
-6. **Serialization Requirements**: `with_custom_data()` / `try_with_custom_data()` require data to be successfully serializable to JSON, avoid using special floating-point numbers (such as `NaN`, `Infinity`)
-7. **Machine UUID**: Uses the `machineid-rs` library to obtain machine unique identifier, which may return the same value in some virtualized environments
-8. **Multi-NIC Support**: The client automatically sends multicast requests on all available IPv4 network interfaces, skipping loopback addresses by default; it falls back to loopback unicast when no non-loopback interface is available, or you can enable loopback explicitly via `include_loopback`
+4. **Data Size**: A single response packet (including the 13-byte protocol header and the `uuid`/`pid`/`custom` wrapper) is limited to 1472 bytes (safe for standard Ethernet MTU 1500; lower-MTU links such as PPPoE may still fragment), leaving about 1.3 KB for custom data; `with_custom_data()` returns `DiscoverError::InvalidConfig` when exceeded
+5. **Security**: No encryption or authentication mechanisms provided, only suitable for trusted network environments. The server includes built-in per-source IP and global token-bucket rate limiting (fixed at 50/s and 500/s internally), and client multicast TTL is fixed at 1 to stay within the local link. Spoofed-source requests cannot be prevented; moreover, rate limiting runs before full decoding and the magic number is public, so anyone who knows the wire format can exhaust a source's token bucket with header-plausible garbage packets, denying the discovery service to legitimate clients (a denial of availability rather than data disclosure — an intentional trade-off of keeping pre-limit checks O(1) under the trusted-LAN premise)
+6. **Serialization Requirements**: `with_custom_data()` requires data to be successfully serializable to JSON, avoid using special floating-point numbers (such as `NaN`, `Infinity`), otherwise it returns an error
+7. **Machine UUID**: Uses the `machineid-rs` library to obtain machine unique identifier, which may return the same value in some virtualized environments; cloned VMs/containers may also share the same PID, in which case UUID+PID deduplication can merge different machines into one device. The identifier is derived from components such as username, machine name, MAC, and OS name, so renaming the machine, upgrading the OS, or changing hardware alters it — it is not stable across time. You can disable machine-fingerprint broadcast via `broadcast_machine_id(false)` (privacy opt-out): uuid then becomes a one-time random instance ID (no machine information, regenerated on each start) and pid is null, and the client can still merge the same instance across NICs via that instance ID
+8. **Multi-NIC Support**: The client automatically sends multicast requests on all available IPv4 network interfaces, skipping loopback addresses by default; it falls back to loopback unicast — discovering only local services, with a warning when non-loopback interfaces exist but all fail to bind — or you can enable the loopback path explicitly via `include_loopback`
+9. **Multicast Self-Healing Precondition**: The periodic leave+join re-triggers an IGMP Report only if this socket is the **sole member** of the multicast group on the interface — kernel multicast membership is reference-counted across sockets, so if another process on the machine (or another `DiscoverServer` instance in the same process) has joined the same group, neither the leave nor the join emits actual IGMP packets and self-healing silently becomes a no-op. This library's client does not join the multicast group (responses are unicast), so it does not trigger this limitation; typical device deployments (this program is the only group member) are unaffected; enabling an IGMP querier on the switch is the proper network-layer fix. Two further nuances: the periodic leave+join itself emits an IGMP Leave every cycle on querier-enabled networks, and if the immediately following Report is lost it can briefly trigger pruning (the "self-heal" occasionally causes the very failure it cures); the default group is now administratively scoped 239.1.1.10 (avoiding the reserved 224.0.0.x control range); 239.0.0.0/8 IS subject to IGMP snooping pruning, so the self-healing above genuinely applies to the default group (still under the sole-member precondition) — keep custom addresses within this administratively scoped range as well
+10. **Privacy**: The machine UUID in responses is an HMAC-SHA256 over components such as username, machine name, and MAC address (with a publicly known constant key), broadcast in cleartext to the whole LAN. Low-entropy components can be recovered by offline guessing, and the identifier is stable and usable for cross-network device tracking; use only in trusted networks. Disable machine-fingerprint broadcast via `broadcast_machine_id(false)` as a mitigation: a one-time random instance ID replaces the fingerprint, preventing cross-session/cross-network tracking (see Consideration 7)
+11. **Protocol Freeze and Wire-Format Limitations**: The packet format is locked byte-by-byte by golden tests and existing field semantics must not change. This cements three protocol-level limitations: (a) CRC32 covers the Payload only, not the 13-byte header — bit flips in Type/Length are undetectable; (b) there is no version field, so implementations cannot negotiate; (c) requests carry no payload and no transaction ID, so responses cannot be correlated with requests (`latency_ms` is therefore a lower-bound estimate; see Consideration 12). If the protocol ever needs to evolve, the compatible path is to activate new Type values (only 0/1 exist today; all others are rejected as invalid, so they are safe to enable) or a new Magic on new ports, letting old and new implementations silently ignore unknown packets and fall back naturally
+12. **Responses Can Be Forged**: Because the protocol has no request-response correlation (Consideration 11), any host on the LAN that knows the multicast address and ports can craft "response" packets without ever receiving a request, and clients will accept them as real devices (`custom` content is entirely attacker-chosen). This library only validates the magic number and CRC — no source authentication. Never treat discovered `custom` data as trusted input; use only in trusted networks (see Consideration 5)
 
 ## 📄 License
 

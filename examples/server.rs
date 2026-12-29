@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "environment": "production"
         }
     });
-    let server = DiscoverServer::new().with_custom_data(custom_data);
+    let server = DiscoverServer::new().with_custom_data(custom_data)?;
 
     // 示例 2: 使用自定义结构体（自动序列化）
     // let service_info = ServiceInfo {
@@ -34,18 +34,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //     version: "2.0.0".to_string(),
     //     port: 8080,
     // };
-    // let server = DiscoverServer::new().with_custom_data(service_info);
+    // let server = DiscoverServer::new().with_custom_data(service_info)?;
 
     // 示例 3: 使用 HashMap
     // use std::collections::HashMap;
     // let mut map = HashMap::new();
     // map.insert("key1", "value1");
     // map.insert("key2", "value2");
-    // let server = DiscoverServer::new().with_custom_data(map);
+    // let server = DiscoverServer::new().with_custom_data(map)?;
 
     // 示例 4: 使用 Vec
     // let tags = vec!["tag1", "tag2", "tag3"];
-    // let server = DiscoverServer::new().with_custom_data(tags);
+    // let server = DiscoverServer::new().with_custom_data(tags)?;
 
     // 示例 5: 不使用自定义数据
     // let server = DiscoverServer::new();
@@ -55,13 +55,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // use simple_discover::{DiscoverConfig, DiscoverServer};
     //
     // let config = DiscoverConfig::new()
-    //     .set_multicast_addr(Ipv4Addr::new(224, 0, 0, 200))
-    //     .set_ports(vec![20001, 20010, 20100])
-    //     .set_listen_addr(Ipv4Addr::new(192, 168, 1, 100)); // 设置自定义监听地址
+    //     .multicast_addr(Ipv4Addr::new(239, 1, 1, 20))
+    //     .ports(vec![20001, 20010, 20100]);
     // let server = DiscoverServer::with_config(config)
-    //     .with_custom_data(json!({"service": "my-app"}));
+    //     .with_custom_data(json!({"service": "my-app"}))?;
 
-    let join_handle = server.start().await?;
+    // start() 消费构建器，返回运行句柄
+    let running = server.start().await?;
 
     println!("Server is running with custom data. Press Ctrl+C to stop.");
 
@@ -70,10 +70,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\nReceived Ctrl+C, shutting down...");
 
-    server.stop();
-
-    // 等待服务器任务完成
-    let _ = join_handle.await;
+    // 优雅停止：通知后台任务退出并等待其结束
+    running.stop().await;
 
     println!("Server stopped gracefully.");
 
