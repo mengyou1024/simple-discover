@@ -25,7 +25,7 @@ pub(crate) fn ipv4_interfaces() -> Result<Vec<(String, Ipv4Addr)>> {
         if seen_ips.insert(ip) {
             result.push((name, ip));
         } else {
-            log::debug!("Skipping duplicate interface IP: {}", ip);
+            tracing::debug!(ip = %ip, "skipping duplicate interface IP");
         }
     }
     Ok(result)
@@ -42,7 +42,7 @@ pub(crate) async fn bind_first_available(ports: &[u16]) -> Result<UdpSocket> {
     for port in ports {
         match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, *port)).await {
             Ok(socket) => return Ok(socket),
-            Err(err) => log::warn!("Port {} is not available: {}", port, err),
+            Err(err) => tracing::warn!(port = *port, error = %err, "port is not available"),
         }
     }
     Err(DiscoverError::NoAvailablePort)
@@ -67,7 +67,7 @@ pub(crate) fn rejoin_multicast(socket: &UdpSocket, multicast_addr: Ipv4Addr) -> 
     let interfaces = match ipv4_interfaces() {
         Ok(interfaces) => interfaces,
         Err(_) => {
-            log::warn!("rejoin_multicast: failed to list network interfaces");
+            tracing::warn!("rejoin_multicast: failed to list network interfaces");
             return false;
         }
     };
@@ -83,14 +83,14 @@ pub(crate) fn rejoin_multicast(socket: &UdpSocket, multicast_addr: Ipv4Addr) -> 
         match socket.join_multicast_v4(multicast_addr, ip) {
             Ok(_) => {
                 joined_any = true;
-                log::debug!("re-joined multicast group {} on {}", multicast_addr, ip);
+                tracing::debug!(group = %multicast_addr, iface = %ip, "re-joined multicast group");
             }
             Err(err) => {
-                log::debug!(
-                    "join multicast group {} on {} failed: {}",
-                    multicast_addr,
-                    ip,
-                    err
+                tracing::debug!(
+                    group = %multicast_addr,
+                    iface = %ip,
+                    error = %err,
+                    "join multicast group failed"
                 )
             }
         }

@@ -22,16 +22,16 @@ name = "server"
 path = "examples/server.rs"
 
 [dependencies]
-log = "0.4"
+tracing = { version = "0.1", features = ["log"] }
 tokio = { version = "1", features = ["net", "rt", "time", "macros", "sync"] }
 serde_json = "1.0"
-serde = "1.0.228"
-crc32fast = "1.5.0"
+serde = "1.0"
+crc32fast = "1.5"
 local-ip-address = "0.6"
 machineid-rs = "1.2"
 socket2 = "0.6"
 
 [dev-dependencies]
-env_logger = { version = "0.11.10", features = ["auto-color"] }
-serde = { version = "1.0.228", features = ["derive"] }
+env_logger = { version = "0.11", features = ["auto-color"] }
+serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "signal"] }

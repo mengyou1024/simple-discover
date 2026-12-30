@@ -14,6 +14,7 @@
 - 🎯 **智能去重**：基于机器 UUID + 进程 PID + 源端口自动去重，同一进程内的多个服务实例也能区分；UUID 缺失时回退到 PID + IP + 源端口
 - 🛡️ **基础防护**：服务端内置按来源 IP 与全局限速，组播 TTL 固定为 1 仅限本地链路；客户端响应收集有上限、请求重发有固定安全间隔；可关闭机器身份广播（隐私 opt-out）
 - 🔁 **可靠发现**：超时窗口内周期性重发请求，并持续接收每张网卡上的所有设备响应
+- 🧭 **可观测性**：基于 tracing 的结构化事件与生命周期 span；未安装 subscriber 时自动桥接 `log` 门面，env_logger 等传统后端无缝兼容
 - 🩹 **组播自愈**：服务端周期性强制重新加入组播组（leave+join 触发 IGMP Report），网卡复位、网络重插、交换机 IGMP 剪枝、启动时网络未就绪等场景下自动恢复可发现性，无需重启进程；成员关系未建立时从 1s 起指数退避快速重试，成功后恢复稳态周期；接收任务 panic 或持续接收错误后自动监督重启（重建套接字并重新加组），连续快速失败时冷却指数退避，无需调用方介入
 
 ## 📦 安装
@@ -497,6 +498,19 @@ Payload: (empty)
 - **CRC32 仅覆盖 Payload**，不覆盖头部：Type/Length 字段位翻转无法检出
 - **无版本字段**：新旧实现无法协商，演进只能启用新 Type 值或新 Magic
 - **无请求-响应关联**（请求无载荷、无事务 ID）：响应可被局域网内任意主机伪造注入
+
+## 🧭 日志与可观测性
+
+本库通过 [tracing](https://docs.rs/tracing) 输出诊断日志：
+
+- **已安装 tracing subscriber 的应用**（如 `tracing_subscriber::fmt().init()`）直接获得结构化事件与 span 上下文。生命周期 span（info 级）：
+  - `server_start`：`multicast` / `ports` / `machine_id` / `bound` / `joined`
+  - `server_stop`：`RunningServer::stop`
+  - `discover`：`timeout_ms` / `multicast` / `ports` / `sockets` / `found`
+- 热点事件：`recv request`（`src` / `multicast` / `bytes`）、`found device`（`ip` / `port` / `uuid` / `pid` / `latency_ms`）等为 debug 级，`response sent` 为 trace 级
+- **未安装 subscriber 的应用**：tracing 的 `log` 特性会把事件自动降级到 `log` 门面，`env_logger` 等传统后端照常工作（本库示例即基于 env_logger），字段以 `key=value` 追加在消息之后
+- 两点注意：① 桥接是"二选一"——安装 subscriber 后，`log` 门面不再收到本库日志；② log 桥接下 span 会额外产生其级别的单行记录（进入/退出为 trace 级、target `tracing::span*`），可按 target 过滤
+- 库自身从不初始化任何全局订阅器/记录器；宿主两者都未安装时，日志调用点经静态门控近似无开销
 
 ## 🧪 运行示例
 

@@ -14,6 +14,7 @@ A lightweight service discovery library based on Rust, using UDP multicast to im
 - 🎯 **Smart Deduplication**: Automatically deduplicates based on machine UUID + process PID + source port, distinguishing multiple service instances within one process; falls back to PID + IP + source port when the UUID is missing
 - 🛡️ **Basic Protection**: Built-in per-source and global rate limiting on the server; multicast TTL is fixed at 1 to stay within the local link; client response collection is capped and requests resend at a fixed safe interval; machine identity broadcast can be disabled (privacy opt-out)
 - 🔁 **Reliable Discovery**: Periodically resends requests within the timeout window and collects all responses on every network interface
+- 🧭 **Observability**: Structured events and lifecycle spans via tracing; automatically bridges to the `log` facade when no subscriber is installed, so classic backends like env_logger keep working
 - 🩹 **Multicast Self-Healing**: The server periodically force-rejoins the multicast group (leave+join to re-trigger IGMP Report), automatically recovering discoverability after NIC resets, cable replugs, switch IGMP snooping pruning, or boot-before-network — no process restart needed; when membership is missing, retries back off exponentially starting at 1s before returning to the steady interval; if the receive task panics or hits persistent receive errors, a supervisor automatically rebuilds the socket and rejoins the group, with exponential cooldown backoff on repeated fast failures and no caller intervention required
 
 ## 📦 Installation
@@ -500,6 +501,19 @@ The format is locked by golden-byte tests, so the following limitations cannot b
 - **CRC32 covers the Payload only**, not the header: bit flips in the Type/Length fields are undetectable
 - **No version field**: implementations cannot negotiate; evolution requires new Type values or a new Magic
 - **No request-response correlation** (requests carry no payload or transaction ID): responses can be forged and injected by any host on the LAN
+
+## 🧭 Logging and Observability
+
+The library emits diagnostics through [tracing](https://docs.rs/tracing):
+
+- **Applications with a tracing subscriber installed** (e.g. `tracing_subscriber::fmt().init()`) get structured events and span context directly. Lifecycle spans (info level):
+  - `server_start`: `multicast` / `ports` / `machine_id` / `bound` / `joined`
+  - `server_stop`: `RunningServer::stop`
+  - `discover`: `timeout_ms` / `multicast` / `ports` / `sockets` / `found`
+- Hot-path events: `recv request` (`src` / `multicast` / `bytes`) and `found device` (`ip` / `port` / `uuid` / `pid` / `latency_ms`) are emitted at debug level; `response sent` is at trace level
+- **Applications without a subscriber**: the `log` feature of tracing automatically downgrades events to the `log` facade, so traditional backends such as `env_logger` keep working out of the box (the bundled examples do exactly this); fields are appended after the message as `key=value` pairs
+- Two caveats: (a) the bridge is either-or — once a subscriber is installed, the `log` facade no longer receives this library's events; (b) under the log bridge, spans additionally emit single log lines at their level (enter/exit records are trace-level with target `tracing::span*`), filterable by target
+- The library never initializes any global subscriber or logger; when the host installs neither, logging call sites are statically gated and cost nearly nothing
 
 ## 🧪 Running Examples
 

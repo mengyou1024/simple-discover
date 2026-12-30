@@ -108,7 +108,8 @@ async fn recv_loop(
 ) -> RecvExit {
     // 使用较大的缓冲区以支持自定义数据
     let mut buf = [0u8; PROTOCOL_BUFFER_SIZE];
-    let mut rate_limiter = RateLimiter::new(RATE_LIMIT_PER_SOURCE, RATE_LIMIT_GLOBAL, Instant::now());
+    let mut rate_limiter =
+        RateLimiter::new(RATE_LIMIT_PER_SOURCE, RATE_LIMIT_GLOBAL, Instant::now());
     let mut consecutive_recv_errors: u32 = 0;
 
     let mut retry_delay = REJOIN_RETRY_MIN;
@@ -147,17 +148,17 @@ async fn recv_loop(
                         // 故障注入：首个数据报即请求重建（早于解码/应答），模拟"持续接收错误判定
                         // socket 卡死"触发 Rebuild 的监督路径
                         if rebuild_on_first_request {
-                            log::debug!("fault injection: request rebuild on first request");
+                            tracing::debug!("fault injection: request rebuild on first request");
                             return RecvExit::Rebuild;
                         }
                         let data = &buf[..len];
                         // 头部预检：非请求型/明显无关的垃圾报文不消耗限速令牌
                         if !is_plausible_frame(data, MSG_TYPE_REQUEST) {
-                            log::debug!("Ignoring non-protocol packet from {}", src);
+                            tracing::debug!(src = %src, "ignoring non-protocol packet");
                             continue;
                         }
                         if !rate_limiter.allow(src.ip(), Instant::now()) {
-                            log::debug!("Rate limited request from {}", src);
+                            tracing::debug!(src = %src, "rate limited request");
                             continue;
                         }
                         // 处理发现请求
@@ -166,12 +167,12 @@ async fn recv_loop(
                     Err(err) => {
                         // 接收错误（如 Windows 上 ICMP 触发的 ConnectionReset）：
                         // 短暂退避，避免持续错误时热循环
-                        log::debug!("recv error: {}", err);
+                        tracing::debug!(error = %err, "recv error");
                         consecutive_recv_errors += 1;
                         if consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                            log::warn!(
-                                "persistent recv errors ({}), requesting socket rebuild",
-                                consecutive_recv_errors
+                            tracing::warn!(
+                                consecutive_errors = consecutive_recv_errors,
+                                "persistent recv errors, requesting socket rebuild"
                             );
                             return RecvExit::Rebuild;
                         }
@@ -215,12 +216,20 @@ async fn supervise(
                 }
                 match bind_first_available(&ports).await {
                     Ok(socket) => {
-                        log::info!("discover server restarting");
+                        tracing::info!(
+                            multicast = %ctx.multicast_addr,
+                            cooldown_ms = restart_delay.as_millis(),
+                            "discover server restarting"
+                        );
                         pending_joined = rejoin_multicast(&socket, ctx.multicast_addr);
                         socket
                     }
                     Err(err) => {
-                        log::warn!("restart bind failed ({}), retrying", err);
+                        tracing::warn!(
+                            error = %err,
+                            next_delay_ms = (restart_delay * 2).min(MAX_RESTART_DELAY).as_millis(),
+                            "restart bind failed, retrying"
+                        );
                         restart_delay = restart_delay.saturating_mul(2).min(MAX_RESTART_DELAY);
                         continue;
                     }
@@ -256,10 +265,10 @@ async fn supervise(
             // 接收循环正常退出（收到停止/取消），监督随之结束
             Ok(RecvExit::Stopped) => break,
             Ok(RecvExit::Rebuild) => {
-                log::warn!("discover server rebuilding socket after persistent recv errors");
+                tracing::warn!("discover server rebuilding socket after persistent recv errors");
             }
             Err(err) if err.is_panic() => {
-                log::error!("discover server receive loop panicked: {}", err);
+                tracing::error!(error = %err, "discover server receive loop panicked");
             }
             // 接收循环 task 被外部取消，等同停止
             Err(_) => break,
@@ -282,7 +291,7 @@ async fn supervise(
         pending_socket = None;
     }
 
-    log::info!("stop discover server");
+    tracing::info!("stop discover server");
 }
 
 /// 获取机器 UUID（进程级缓存：查询涉及 WMI/注册表/子进程，代价高且结果
@@ -361,15 +370,20 @@ fn handle_discover_request(
     // 尝试解码消息
     match decode_message(received_data) {
         Ok((MSG_TYPE_REQUEST, _json)) => {
-            log::debug!("recv request from {} at multicast {}", src, ctx.multicast_addr);
+            tracing::debug!(
+                src = %src,
+                multicast = %ctx.multicast_addr,
+                bytes = ctx.response_buf.len(),
+                "recv request"
+            );
             match socket.try_send_to(&ctx.response_buf, src) {
-                Ok(_) => log::debug!("send response to {}", src),
-                Err(err) => log::debug!("send error to {}: {}", src, err),
+                Ok(_) => tracing::trace!(src = %src, "response sent"),
+                Err(err) => tracing::debug!(src = %src, error = %err, "send response error"),
             }
         }
         Ok(_) => {}
         Err(err) => {
-            log::debug!("decode message error from {}: {}", src, err);
+            tracing::debug!(src = %src, error = %err, "decode message error");
         }
     }
 }
@@ -458,6 +472,19 @@ impl DiscoverServer {
     /// 接收循环会按指数退避快速重试自动自愈。
     /// # Errors
     /// 配置无效（端口列表为空/含 0、组播地址非法）或所有端口均不可用时返回错误
+    #[tracing::instrument(
+        level = "info",
+        name = "server_start",
+        skip(self),
+        err,
+        fields(
+            multicast = %self.config.multicast_addr,
+            ports = ?self.config.ports,
+            machine_id = self.config.broadcast_machine_id,
+            bound = tracing::field::Empty,
+            joined = tracing::field::Empty,
+        )
+    )]
     pub async fn start(self) -> crate::Result<RunningServer> {
         self.config.validate()?;
 
@@ -483,7 +510,9 @@ impl DiscoverServer {
             // 避免阻塞 tokio worker（进程级缓存，多实例仅查询一次）
             let machine_uuid = tokio::task::spawn_blocking(machine_uuid_cached)
                 .await
-                .map_err(|err| DiscoverError::Other(format!("machine UUID task failed: {}", err)))?;
+                .map_err(|err| {
+                    DiscoverError::Other(format!("machine UUID task failed: {}", err))
+                })?;
             ResponsePayload::new(machine_uuid, self.pid, self.custom_data.clone())
         } else {
             let instance_id = self.instance_id.get_or_init(random_instance_id);
@@ -504,9 +533,11 @@ impl DiscoverServer {
             )));
         }
 
+        let span = tracing::Span::current();
         if let Ok(addr) = socket.local_addr() {
-            log::info!("start discover server: {}", addr);
+            span.record("bound", tracing::field::display(addr));
         }
+        span.record("joined", joined);
 
         let ctx = Arc::new(RecvCtx {
             multicast_addr: self.config.multicast_addr,
@@ -552,11 +583,12 @@ pub struct RunningServer {
 
 impl RunningServer {
     /// 停止服务并等待后台任务退出
+    #[tracing::instrument(level = "info", name = "server_stop", skip(self))]
     pub async fn stop(mut self) {
         let _ = self.stop_tx.send(true);
         if let Some(task) = self.task.take() {
             if let Err(err) = task.await {
-                log::warn!("discover server task ended abnormally: {}", err);
+                tracing::warn!(error = %err, "discover server task ended abnormally");
             }
         }
     }

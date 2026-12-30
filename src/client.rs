@@ -78,16 +78,38 @@ impl DiscoverClient {
     /// * `timeout` - 设备发现超时时间
     /// # Returns
     /// `Vec<DiscoveredDevice>` - 发现到的设备列表（包含 IP 和可选的自定义数据）
+    /// 启动设备发现。结果概要（socket 数、发现设备数）记录在 `discover` span 上，
+    /// 订阅了 tracing 的应用可直接按字段过滤；未安装 subscriber 时经 log 门面
+    /// 输出为 `key=value` 追加字段。
+    #[tracing::instrument(
+        level = "info",
+        name = "discover",
+        skip(self),
+        err,
+        fields(
+            timeout_ms = timeout.as_millis(),
+            multicast = %self.config.multicast_addr,
+            ports = ?self.config.ports,
+            sockets = tracing::field::Empty,
+            found = tracing::field::Empty,
+        )
+    )]
     pub async fn discover(&self, timeout: Duration) -> crate::Result<Vec<DiscoveredDevice>> {
         self.config.validate()?;
 
         let sockets = bind_client_sockets(&self.config).await?;
-        log::debug!("Created {} sockets for discovery", sockets.len());
+        let span = tracing::Span::current();
+        span.record("sockets", sockets.len());
+        tracing::debug!(
+            socket_count = sockets.len(),
+            "created sockets for discovery"
+        );
 
         let mut devices = collect_responses(&sockets, &self.config, timeout).await;
         dedup_devices(&mut devices);
 
-        log::info!("Discovery completed, found {} devices", devices.len());
+        span.record("found", devices.len());
+        tracing::info!(device_count = devices.len(), "discovery completed");
         Ok(devices)
     }
 }
@@ -107,13 +129,13 @@ async fn bind_client_sockets(config: &DiscoverConfig) -> crate::Result<Vec<Clien
     for (name, ip) in &interfaces {
         if ip.is_loopback() {
             if !config.include_loopback {
-                log::debug!("Skipping loopback interface: {}", name);
+                tracing::debug!(iface = %name, "skipping loopback interface");
                 continue;
             }
 
             // 回环地址使用单播，避免部分系统不支持回环组播
             if let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(*ip, 0)).await {
-                log::debug!("Using loopback interface {} ({}) with unicast", name, ip);
+                tracing::debug!(iface = %name, ip = %ip, "using loopback interface with unicast");
                 sockets.push(ClientSocket {
                     socket: Arc::new(socket),
                     target_ip: *ip,
@@ -127,36 +149,36 @@ async fn bind_client_sockets(config: &DiscoverConfig) -> crate::Result<Vec<Clien
         match UdpSocket::bind(bind_addr).await {
             Ok(socket) => {
                 if let Err(err) = socket.set_multicast_ttl_v4(MULTICAST_TTL) {
-                    log::debug!(
-                        "Failed to set multicast TTL on interface {} ({}): {}",
-                        name,
-                        ip,
-                        err
+                    tracing::debug!(
+                        iface = %name,
+                        ip = %ip,
+                        error = %err,
+                        "failed to set multicast TTL"
                     );
                 }
                 // 显式固定组播出接口（IP_MULTICAST_IF）：bind 只固定源地址，
                 // 在 Linux 等平台上组播出口由路由表决定，不设置会导致所有 socket
                 // 都从默认路由网卡发包，其他链路上的设备收不到请求
                 if let Err(err) = SockRef::from(&socket).set_multicast_if_v4(ip) {
-                    log::debug!(
-                        "Failed to set multicast interface on {} ({}): {}",
-                        name,
-                        ip,
-                        err
+                    tracing::debug!(
+                        iface = %name,
+                        ip = %ip,
+                        error = %err,
+                        "failed to set multicast interface"
                     );
                 }
-                log::debug!("Using interface {} ({}) for multicast discovery", name, ip);
+                tracing::debug!(iface = %name, ip = %ip, "using interface for multicast discovery");
                 sockets.push(ClientSocket {
                     socket: Arc::new(socket),
                     target_ip: config.multicast_addr,
                 });
             }
             Err(err) => {
-                log::debug!(
-                    "Failed to bind socket on interface {} ({}): {}",
-                    name,
-                    ip,
-                    err
+                tracing::debug!(
+                    iface = %name,
+                    ip = %ip,
+                    error = %err,
+                    "failed to bind socket on interface"
                 );
             }
         }
@@ -166,11 +188,9 @@ async fn bind_client_sockets(config: &DiscoverConfig) -> crate::Result<Vec<Clien
     // 远端发现已经失效——无论此时是否因 include_loopback 已有回环 socket，
     // 都必须 warn 暴露，而不是静默地只发现本机
     let has_non_loopback_iface = interfaces.iter().any(|(_, ip)| !ip.is_loopback());
-    let bound_non_loopback = sockets
-        .iter()
-        .any(|entry| !entry.target_ip.is_loopback());
+    let bound_non_loopback = sockets.iter().any(|entry| !entry.target_ip.is_loopback());
     if has_non_loopback_iface && !bound_non_loopback {
-        log::warn!(
+        tracing::warn!(
             "No non-loopback interface socket is usable (all binds failed); \
              discovery will only find local services via loopback"
         );
@@ -180,14 +200,14 @@ async fn bind_client_sockets(config: &DiscoverConfig) -> crate::Result<Vec<Clien
     if sockets.is_empty() {
         match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await {
             Ok(socket) => {
-                log::debug!("Falling back to loopback unicast discovery");
+                tracing::debug!("falling back to loopback unicast discovery");
                 sockets.push(ClientSocket {
                     socket: Arc::new(socket),
                     target_ip: Ipv4Addr::LOCALHOST,
                 });
             }
             Err(err) => {
-                log::debug!("Failed to bind loopback socket: {}", err);
+                tracing::debug!(error = %err, "failed to bind loopback socket");
             }
         }
     }
@@ -216,11 +236,11 @@ async fn collect_responses(
     send_requests(sockets, &request_buf, &config.ports).await;
     *last_send.lock().unwrap() = Instant::now();
 
-    log::info!(
-        "Sent requests to {}:[{:?}] from {} interfaces",
-        config.multicast_addr,
-        config.ports,
-        sockets.len()
+    tracing::info!(
+        multicast = %config.multicast_addr,
+        ports = ?config.ports,
+        interfaces = sockets.len(),
+        "sent discovery requests"
     );
 
     // 每个 socket 持续接收直到超时，收集所有响应
@@ -254,7 +274,7 @@ async fn collect_responses(
     for handle in join_handles {
         match handle.await {
             Ok(mut found) => devices.append(&mut found),
-            Err(err) => log::warn!("Receive task failed: {}", err),
+            Err(err) => tracing::warn!(error = %err, "receive task failed"),
         }
     }
 
@@ -266,10 +286,11 @@ async fn send_requests(sockets: &[ClientSocket], request_buf: &[u8], ports: &[u1
         for port in ports {
             let target = SocketAddrV4::new(entry.target_ip, *port);
             if let Err(err) = entry.socket.send_to(request_buf, target).await {
-                log::debug!(
-                    "Failed to send request via {:?}: {}",
-                    entry.socket.local_addr(),
-                    err
+                tracing::debug!(
+                    local_addr = ?entry.socket.local_addr(),
+                    target = %target,
+                    error = %err,
+                    "failed to send request"
                 );
             }
         }
@@ -294,10 +315,10 @@ async fn socket_receive_responses(
                 if let Some(device) = parse_response(&buf[..len], src, latency, &ports) {
                     devices.push(device);
                     if devices.len() >= MAX_COLLECTED_RESPONSES {
-                        log::warn!(
-                            "Response collection cap ({}) reached on {:?}, stopping early",
-                            MAX_COLLECTED_RESPONSES,
-                            socket.local_addr()
+                        tracing::warn!(
+                            cap = MAX_COLLECTED_RESPONSES,
+                            local_addr = ?socket.local_addr(),
+                            "response collection cap reached, stopping early"
                         );
                         break;
                     }
@@ -305,7 +326,7 @@ async fn socket_receive_responses(
             }
             Ok(Err(err)) => {
                 // Windows 上向未监听端口发包可能收到 ICMP 触发的错误，继续接收直到超时
-                log::debug!("Recv error from {:?}: {}", socket.local_addr(), err);
+                tracing::debug!(local_addr = ?socket.local_addr(), error = %err, "recv error");
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -356,7 +377,7 @@ fn parse_response(
     let (msg_type, json) = match decode_message(received_data) {
         Ok(message) => message,
         Err(err) => {
-            log::debug!("Received invalid message from {}: {}", src, err);
+            tracing::debug!(src = %src, error = %err, "received invalid message");
             return None;
         }
     };
@@ -372,20 +393,20 @@ fn parse_response(
     let source_port = src_addr.port();
 
     if !ports.contains(&source_port) {
-        log::debug!("Received response from unexpected port: {}", source_port);
+        tracing::debug!(port = source_port, "response from unexpected port");
         return None;
     }
 
     // 从 JSON 中提取 UUID、PID 和 custom 数据（宽松解析，与服务端共享结构定义）
     let payload = ResponsePayload::from_value(json.as_ref());
 
-    log::debug!(
-        "Found device at {}:{} \n   UUID: {}\n   PID : {:?}\n   Latency: {:?}",
-        ip,
-        source_port,
-        payload.uuid.as_deref().unwrap_or("N/A"),
-        payload.pid,
-        latency
+    tracing::debug!(
+        ip = %ip,
+        port = source_port,
+        uuid = ?payload.uuid,
+        pid = ?payload.pid,
+        latency_ms = latency.as_millis(),
+        "found device"
     );
 
     Some(DiscoveredDevice {

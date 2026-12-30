@@ -43,8 +43,7 @@ fn assert_single_instance(devices: &[DiscoveredDevice], expect_data: serde_json:
     } else {
         assert!(
             ours.iter()
-                .all(|d| d.pid == Some(std::process::id())
-                    && d.source_port == ours[0].source_port),
+                .all(|d| d.pid == Some(std::process::id()) && d.source_port == ours[0].source_port),
             "UUID 缺失时多条记录必须同属本进程同一实例: {ours:?}"
         );
     }
@@ -112,10 +111,7 @@ async fn test_discover_custom_struct() {
 
     let devices = discover_with(server, client, Duration::from_secs(2)).await;
 
-    assert_single_instance(
-        &devices,
-        json!({"name": "My Server", "version": "1.0.0"}),
-    );
+    assert_single_instance(&devices, json!({"name": "My Server", "version": "1.0.0"}));
 }
 
 #[tokio::test]
@@ -362,7 +358,9 @@ async fn test_rebuild_exit_restarts_socket() {
     // 第一轮：首个数据报触发 Rebuild，不可能来得及应答
     let devices = client.discover(Duration::from_millis(400)).await.unwrap();
     assert!(
-        devices.iter().all(|d| d.data.as_ref() != Some(&json!("rebuild"))),
+        devices
+            .iter()
+            .all(|d| d.data.as_ref() != Some(&json!("rebuild"))),
         "第一轮应在应答前触发 Rebuild"
     );
 

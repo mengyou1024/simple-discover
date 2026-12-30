@@ -47,9 +47,8 @@ pub(crate) fn encode_request() -> Vec<u8> {
 /// 编码响应消息，payload 为 JSON 值；None 表示空 payload
 pub(crate) fn encode_response(payload: Option<&Value>) -> Result<Vec<u8>> {
     let payload = match payload {
-        Some(data) => serde_json::to_vec(data).map_err(|e| {
-            DiscoverError::Other(format!("Failed to serialize custom data: {}", e))
-        })?,
+        Some(data) => serde_json::to_vec(data)
+            .map_err(|e| DiscoverError::Other(format!("Failed to serialize custom data: {}", e)))?,
         None => vec![],
     };
     Ok(encode_message(MSG_TYPE_RESPONSE, &payload))
